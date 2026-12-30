@@ -16,4 +16,6 @@ Under TLS 1.3, a broker that refuses the client certificate now ends the connect
 
 A `str` containing a lone surrogate, as a field-table key or value, now raises the new `UnencodableStringError`, an `AMQPError`, instead of `UnicodeEncodeError`, so update any handler that catches `UnicodeEncodeError` around a publish or `client_properties` (#1940).
 
+A blocking call on a `pika.Connection` channel that raises `TimeoutError` now also closes that channel at once, so open a new channel instead of retrying on the old one. Calls still queued behind the timed-out one are dropped, and the broker requeues the channel's unacknowledged messages, including one a timed-out `basic_get` fetched. See [When a blocking call times out](https://pika.github.io/pika/latest/modules/adapters/thread_safe/#when-a-blocking-call-times-out) (#1942, #1960).
+
 The same notes are in the changelog, which also carries the full version history: https://pika.github.io/pika/latest/changelog/
