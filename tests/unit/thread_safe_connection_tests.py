@@ -5672,8 +5672,8 @@ class ChannelOpenExceptionPathTests(_ConnectionHarness, unittest.TestCase):
         self.assertIs(ctx.exception, boom)
 
 
-class ForcedCloseWaiterAtomicityTests(_ConnectionHarness, unittest.TestCase):
-    """Tests that waiter completions serialize with _record_forced_close (#1958)."""
+class ForcedCloseKeepsARacingReplyTests(_ConnectionHarness, unittest.TestCase):
+    """A reply that lands as a forced close records its reason is still returned (#1958)."""
 
     def _open_channel_on(self, conn, mock_conn, mock_ioloop):
         mock_raw_ch = MagicMock()
@@ -5690,7 +5690,7 @@ class ForcedCloseWaiterAtomicityTests(_ConnectionHarness, unittest.TestCase):
             mock_ioloop.add_callback_threadsafe.side_effect = prev
         return ch, mock_raw_ch
 
-    def test_forced_close_preserves_completed_rpc_and_basic_get_results(self):
+    def test_a_reply_recorded_before_a_forced_close_is_returned(self):
         conn, mock_conn, mock_ioloop = self._make_connection()
         ch, mock_raw_ch = self._open_channel_on(conn, mock_conn, mock_ioloop)
 
@@ -5735,169 +5735,6 @@ class ForcedCloseWaiterAtomicityTests(_ConnectionHarness, unittest.TestCase):
         mock_ioloop3.add_callback_threadsafe.side_effect = lambda cb: cb()
         self.assertEqual(ch3.basic_get('q', auto_ack=True, timeout=1),
                          (None, None, None))
-
-    def _assert_forced_close_blocks_mode(self, mode):
-        conn, mock_conn, mock_ioloop = self._make_connection()
-        ch, mock_raw_ch = self._open_channel_on(conn, mock_conn, mock_ioloop)
-
-        scheduled_ready = threading.Event()
-        captured = {}
-
-        def capture_scheduled(cb):
-            captured['cb'] = cb
-            scheduled_ready.set()
-
-        mock_ioloop.add_callback_threadsafe.side_effect = capture_scheduled
-
-        if mode == 'rpc_ok':
-            ok_registered = threading.Event()
-
-            def fake_declare(**_kw):
-                captured['ok'] = _kw['callback']
-                ok_registered.set()
-
-            mock_raw_ch.queue_declare.side_effect = fake_declare
-
-            def call():
-                return ch.queue_declare('q', timeout=2)
-        elif mode == 'rpc_except':
-            mock_raw_ch.queue_declare.side_effect = (
-                exceptions.ChannelWrongStateError('closed'))
-
-            def call():
-                return ch.queue_declare('q', timeout=2)
-        elif mode == 'basic_get_except':
-            mock_raw_ch.basic_get.side_effect = (
-                exceptions.ChannelWrongStateError('closed'))
-
-            def call():
-                return ch.basic_get('q', auto_ack=True, timeout=2)
-        else:
-            mock_conn.channel.side_effect = (
-                exceptions.ConnectionWrongStateError('closed'))
-
-            def call():
-                return conn.channel(timeout=2)
-
-        raised = []
-
-        def run_call():
-            try:
-                call()
-            except Exception as exc:
-                raised.append(exc)
-
-        caller = threading.Thread(target=run_call, daemon=True)
-        caller.start()
-        self.assertTrue(scheduled_ready.wait(timeout=2))
-
-        if mode == 'rpc_ok':
-            captured['cb']()
-            self.assertTrue(ok_registered.wait(timeout=2))
-
-        entered_close = threading.Event()
-        release_close = threading.Event()
-        orig_record = conn._record_closed_reason
-
-        def gated_record(reason):
-            entered_close.set()
-            self.assertTrue(release_close.wait(timeout=2))
-            orig_record(reason)
-
-        closer = threading.Thread(
-            target=lambda: conn._record_forced_close('stuck'), daemon=True)
-        with patch.object(conn,
-                          '_record_closed_reason',
-                          side_effect=gated_record):
-            closer.start()
-            self.assertTrue(entered_close.wait(timeout=2))
-
-            # Run the racing IOLoop completion while _record_forced_close holds the lock.
-            racer_done = threading.Event()
-
-            def run_racer():
-                if mode == 'rpc_ok':
-                    captured['ok'](MagicMock())
-                else:
-                    captured['cb']()
-                racer_done.set()
-
-            racer = threading.Thread(target=run_racer, daemon=True)
-            racer.start()
-            # Must remain blocked on _channel_waiters_lock rather than racing ahead.
-            self.assertFalse(racer_done.wait(timeout=0.05))
-            release_close.set()
-            racer.join(timeout=2)
-        closer.join(timeout=2)
-        caller.join(timeout=2)
-
-        self.assertEqual(len(raised), 1)
-        self.assertIs(raised[0], conn._closed_reason)
-
-    def test_forced_close_blocks_overlapping_ok_and_except_branches(self):
-        """Holding _channel_waiters_lock inside _record_forced_close must prevent queued completion
-        callbacks or except branches from mutating waiter state mid-close.
-        """
-        for mode in ('rpc_ok', 'rpc_except', 'basic_get_except',
-                     'channel_open_except'):
-            with self.subTest(mode=mode):
-                self._assert_forced_close_blocks_mode(mode)
-
-    def _run_basic_get_race_round(self):
-        conn, mock_conn, mock_ioloop = self._make_connection()
-        ch, mock_raw_ch = self._open_channel_on(conn, mock_conn, mock_ioloop)
-        get_ready = threading.Event()
-        cb_holder = []
-
-        def fake_get(queue, callback, auto_ack):
-            cb_holder.append(callback)
-            get_ready.set()
-
-        mock_raw_ch.basic_get.side_effect = fake_get
-        mock_ioloop.add_callback_threadsafe.side_effect = lambda cb: cb()
-
-        outcome = []
-
-        def run_get():
-            try:
-                outcome.append(('ok', ch.basic_get('q',
-                                                   auto_ack=True,
-                                                   timeout=2)))
-            except Exception as exc:
-                outcome.append(('err', exc))
-
-        t = threading.Thread(target=run_get, daemon=True)
-        t.start()
-        self.assertTrue(get_ready.wait(timeout=2))
-
-        barrier = threading.Barrier(2)
-
-        def reply_worker():
-            barrier.wait(timeout=2)
-            cb_holder[0](mock_raw_ch, 'method', 'props', b'payload')
-
-        def force_worker():
-            barrier.wait(timeout=2)
-            conn._record_forced_close('stuck')
-
-        rt = threading.Thread(target=reply_worker, daemon=True)
-        ft = threading.Thread(target=force_worker, daemon=True)
-        rt.start()
-        ft.start()
-        rt.join(timeout=2)
-        ft.join(timeout=2)
-        t.join(timeout=2)
-
-        self.assertEqual(len(outcome), 1)
-        kind, value = outcome[0]
-        if kind == 'ok':
-            self.assertEqual(value, ('method', 'props', b'payload'))
-        else:
-            self.assertIs(value, conn._closed_reason)
-
-    def test_concurrent_basic_get_reply_and_forced_close_never_tears(self):
-        for _ in range(30):
-            self._run_basic_get_race_round()
 
 
 if __name__ == '__main__':

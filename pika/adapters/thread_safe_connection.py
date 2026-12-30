@@ -189,28 +189,6 @@ def _reraisable(error: BaseException, close_reason: BaseException | None,
     return _with_close_traceback(error, close_tb)
 
 
-def _set_waiter_error(lock: threading.Lock, ready: Event,
-                      error: list[BaseException | None],
-                      exc: BaseException) -> bool:
-    """
-    Record an error on an unfinished waiter under *lock* and wake it.
-
-    Holding *lock* makes setting the error and event atomic with connection-close paths such as
-    `_record_forced_close`, so neither a completed reply nor an already-recorded close reason is
-    overwritten (#1958).
-
-    :returns:``True`` if this call recorded *exc* and woke the waiter, ``False`` if the waiter had
-        already finished.
-    """
-    with lock:
-        if ready.is_set():
-            return False
-        if error[0] is None:
-            error[0] = exc
-        ready.set()
-        return True
-
-
 def _submit_or_terminate(pool: _BoundedWorkPool, connection: SelectConnection,
                          drop_msg: str, fn: Callable[...,
                                                      None], *args: Any) -> None:
@@ -1139,22 +1117,22 @@ class Channel:
         result: list[_R] = []
 
         def _on_ok(method_frame: _R) -> None:
-            with self._wrapper._channel_waiters_lock:
-                if not ready.is_set():
-                    result.append(method_frame)
-                    ready.set()
+            result.append(method_frame)
+            ready.set()
 
         def _on_chan_close(ch, reason) -> None:
-            _set_waiter_error(self._wrapper._channel_waiters_lock, ready, error,
-                              reason)
+            if not ready.is_set():
+                if error[0] is None:
+                    error[0] = reason
+                ready.set()
 
         def _invoke() -> None:
             try:
                 self._channel.add_on_close_callback(_on_chan_close)
                 send(_on_ok)
             except Exception as exc:
-                _set_waiter_error(self._wrapper._channel_waiters_lock, ready,
-                                  error, exc)
+                error[0] = exc
+                ready.set()
                 return
             # The frame is on the wire.  Run the post-send hook separately: if
             # send delivered its response synchronously (result and
@@ -1165,9 +1143,10 @@ class Channel:
                 try:
                     on_sent()
                 except Exception as exc:
-                    if not _set_waiter_error(
-                            self._wrapper._channel_waiters_lock, ready, error,
-                            exc):
+                    if not ready.is_set():
+                        error[0] = exc
+                        ready.set()
+                    else:
                         LOGGER.exception(
                             'on_sent hook raised after %s completed',
                             method_name)
@@ -1182,7 +1161,9 @@ class Channel:
             self._unregister_waiter(ready, error)
             self._release_close_callback(_on_chan_close)
 
-        if error[0] is not None:
+        # A reply stands over a connection close that raced it (#1958).
+        reason = self._wrapper._closed_reason
+        if error[0] is not None and not (result and error[0] is reason):
             raise _reraisable(error[0], self._wrapper._closed_reason,
                               self._wrapper._closed_reason_tb)
         return result[0]
@@ -1404,23 +1385,22 @@ class Channel:
         :raises TimeoutError: if *timeout* expires before the response arrives.
         """
         ready, error = self._register_waiter()
-        result = [None, None, None]
+        # One append, so a forced close that wakes the caller mid-reply never sees half of it.
+        result: list[tuple[Any, ...]] = []
 
         def _on_get_ok(ch, method, properties, body) -> None:
-            with self._wrapper._channel_waiters_lock:
-                if not ready.is_set():
-                    result[0] = method
-                    result[1] = properties
-                    result[2] = body
-                    ready.set()
+            result.append((method, properties, body))
+            ready.set()
 
         def _on_get_empty(method_frame) -> None:
-            with self._wrapper._channel_waiters_lock:
-                ready.set()
+            result.append((None, None, None))
+            ready.set()
 
         def _on_chan_close(ch, reason) -> None:
-            _set_waiter_error(self._wrapper._channel_waiters_lock, ready, error,
-                              reason)
+            if not ready.is_set():
+                if error[0] is None:
+                    error[0] = reason
+                ready.set()
 
         def _get() -> None:
             try:
@@ -1436,8 +1416,8 @@ class Channel:
                     auto_ack=auto_ack,
                 )
             except Exception as exc:
-                _set_waiter_error(self._wrapper._channel_waiters_lock, ready,
-                                  error, exc)
+                error[0] = exc
+                ready.set()
 
         self._wrapper._schedule_unchecked(_get)
 
@@ -1453,10 +1433,12 @@ class Channel:
                 _on_chan_close, lambda: self._channel.remove_callback(
                     _on_get_empty, [spec.Basic.GetEmpty]))
 
-        if error[0] is not None:
+        # A reply stands over a connection close that raced it (#1958).
+        reason = self._wrapper._closed_reason
+        if error[0] is not None and not (result and error[0] is reason):
             raise _reraisable(error[0], self._wrapper._closed_reason,
                               self._wrapper._closed_reason_tb)
-        return tuple(result)
+        return result[0] if result else (None, None, None)
 
     def add_on_cancel_callback(self, callback) -> None:
         """
@@ -2094,27 +2076,23 @@ class Channel:
         ready, error = self._register_waiter()
 
         def _close() -> None:
-            with self._wrapper._channel_waiters_lock:
-                if self._channel.is_closed or self._channel.is_closing:
-                    ready.set()
-                    return
+            if self._channel.is_closed or self._channel.is_closing:
+                ready.set()
+                return
 
             def _on_channel_close(channel, reason) -> None:
                 from pika.exceptions import ChannelClosedByClient
-                with self._wrapper._channel_waiters_lock:
-                    if not ready.is_set():
-                        if (not isinstance(reason, ChannelClosedByClient) and
-                                error[0] is None):
-                            error[0] = reason
-                        ready.set()
+                if not isinstance(reason, ChannelClosedByClient):
+                    error[0] = reason
+                ready.set()
 
             try:
                 self._channel.add_on_close_callback(_on_channel_close)
                 self._channel.close(reply_code=reply_code,
                                     reply_text=reply_text)
             except Exception as exc:
-                _set_waiter_error(self._wrapper._channel_waiters_lock, ready,
-                                  error, exc)
+                error[0] = exc
+                ready.set()
 
         try:
             # Cancel consumers and run the queued callbacks before closing, so
@@ -2632,15 +2610,14 @@ class Connection:
         def _open() -> None:
 
             def _on_open(ch: pika.channel.Channel) -> None:
-                with self._channel_waiters_lock:
-                    if not ready.is_set():
-                        result.append(ch)
-                        ready.set()
+                result.append(ch)
+                ready.set()
 
             try:
                 self._connection.channel(on_open_callback=_on_open)
             except Exception as exc:
-                _set_waiter_error(self._channel_waiters_lock, ready, error, exc)
+                error[0] = exc
+                ready.set()
 
         self._connection.ioloop.add_callback_threadsafe(_open)
 
@@ -2875,7 +2852,7 @@ class Connection:
                 Exception('connection force-closed: ' +
                           (reason or 'broker did not respond to close')))
             for event, error in self._blocking_waiters:
-                if not event.is_set() and error[0] is None:
+                if error[0] is None:
                     error[0] = self._closed_reason
                 event.set()
             self._blocking_waiters.clear()
