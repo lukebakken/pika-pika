@@ -872,7 +872,8 @@ class URLParameters(Parameters):
             self.virtual_host = url_unquote(segments[1])
 
         # Handle query string values, validating and assigning them
-        self._all_url_query_values = url_parse_qs(parts.query)
+        self._all_url_query_values = url_parse_qs(parts.query,
+                                                  keep_blank_values=True)
 
         for name, value in self._all_url_query_values.items():
             try:
@@ -886,6 +887,9 @@ class URLParameters(Parameters):
                 raise ValueError(
                     f'Expected exactly one value for URL parameter '
                     f'{name}, but got {len(value)} values: {value}')
+
+            if not single_value:
+                raise ValueError(f'URL parameter {name!r} has a blank value')
 
             set_value(single_value)
 
