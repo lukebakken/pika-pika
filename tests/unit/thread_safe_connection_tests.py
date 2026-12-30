@@ -6828,7 +6828,7 @@ class ForcedCloseKeepsARacingReplyTests(_ConnectionHarness, unittest.TestCase):
         ch2, mock_raw_ch2 = self._open_channel_on(conn2, mock_conn2,
                                                   mock_ioloop2)
 
-        def get_and_force_close(queue, callback, auto_ack):
+        def get_and_force_close(queue, callback, auto_ack, empty_callback):
             callback(mock_raw_ch2, 'm', 'p', b'body')
             conn2._record_forced_close('stuck')
 
@@ -6841,12 +6841,10 @@ class ForcedCloseKeepsARacingReplyTests(_ConnectionHarness, unittest.TestCase):
         conn3, mock_conn3, mock_ioloop3 = self._make_connection()
         ch3, mock_raw_ch3 = self._open_channel_on(conn3, mock_conn3,
                                                   mock_ioloop3)
-        empty_cb_holder = []
-        mock_raw_ch3.add_callback.side_effect = (
-            lambda cb, **_kw: empty_cb_holder.append(cb))
 
-        def get_empty_and_force_close(queue, callback, auto_ack):
-            empty_cb_holder[0](MagicMock())
+        def get_empty_and_force_close(queue, callback, auto_ack,
+                                      empty_callback):
+            empty_callback(MagicMock())
             conn3._record_forced_close('stuck')
 
         mock_raw_ch3.basic_get.side_effect = get_empty_and_force_close
