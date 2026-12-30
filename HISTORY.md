@@ -20,6 +20,8 @@ A `str` containing a lone surrogate, as a field-table key or value, now raises t
 
 A blocking call on a `pika.Connection` channel that raises `TimeoutError` now also closes that channel at once, so open a new channel instead of retrying on the old one. Calls still queued behind the timed-out one are dropped, and the broker requeues the channel's unacknowledged messages, including one a timed-out `basic_get` fetched. See [When a blocking call times out](https://pika.github.io/pika/latest/modules/adapters/thread_safe/#when-a-blocking-call-times-out) (#1942, #1960).
 
+On `pika.Connection`, a blocking call such as `queue_declare` made on a connection's IOLoop thread, from `add_callback_threadsafe`, `on_publish` or `on_close_callback`, now raises `RuntimeError` when it would wait for that thread: a call on the same open connection, or on another connection whose IOLoop is waiting for this one. In 1.5.2 it raised `TimeoutError` once its timeout expired, or hung with `timeout=None`. `close()` and `abort()` in that position start the close and return without waiting for it (#1882).
+
 ## Upgrading to 1.5.2
 
 Four changes are worth reading before you upgrade. Each turns a call that failed late, or brought down the connection, into an error raised where the call is made.

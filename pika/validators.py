@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import numbers
-
 import threading
 from typing import Any, Callable
 
