@@ -5,6 +5,7 @@ behaviors for an AMQP Channel.
 from __future__ import annotations
 
 import functools
+import io
 import logging
 import uuid
 from collections import deque
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Union
 
 from pika import exceptions, frame, spec, validators
 from pika._utils import as_bytes, override
+from pika.callback import CallbackManager
 from pika.exchange_type import ExchangeType
 
 if TYPE_CHECKING:
@@ -32,6 +34,7 @@ _OnConfirmDeliveryCallback = Callable[[frame.Method[spec.Confirm.SelectOk]],
 _OnBasicConsumeCallback = Callable[[frame.Method[spec.Basic.ConsumeOk]], None]
 _OnBasicGetCallback = Callable[
     ['Channel', spec.Basic.GetOk, spec.BasicProperties, bytes], None]
+_OnBasicGetEmptyCallback = Callable[[frame.Method[spec.Basic.GetEmpty]], None]
 _OnBasicRecoverCallback = Callable[[frame.Method[spec.Basic.RecoverOk]], None]
 _OnBasicQosCallback = Callable[[frame.Method[spec.Basic.QosOk]], None]
 _OnBasicCancelCallback = Callable[[frame.Method[spec.Basic.CancelOk]], None]
@@ -119,8 +122,10 @@ class Channel:
         # them `_cancelled` retains; see `_retain_cancelled_tag`.
         self._nowait_cancelled: deque = deque()
         self._consumers: dict = {}
+        self._auto_ack_consumers: set[str] = set()
         self._on_flowok_callback: Callable[..., Any] | None = None
         self._on_getok_callback: Callable[..., Any] | None = None
+        self._on_getempty_callback: _OnBasicGetEmptyCallback | None = None
         self._on_ack_nack_callback: _OnAckNackCallback | None = None
         self._on_openok_callback: Callable[..., Any] | None = on_open_callback
         self._state: int = self.CLOSED
@@ -131,6 +136,9 @@ class Channel:
         # close; otherwise another exception describing the reason for failure
         # (most likely connection failure).
         self._closing_reason = None  # type: None | Exception
+
+        # True once we answer the broker's Channel.Close, which frees the channel on its side.
+        self._close_ok_sent = False
 
         # opaque cookie value set by wrapper layer (e.g., BlockingConnection)
         # via _set_cookie
@@ -212,6 +220,9 @@ class Channel:
         """
         Pass a callback function that will be called when basic_publish is sent a message that has
         been rejected and returned by the server.
+
+        A returned message whose headers nest tables and arrays more than 32 deep closes the
+        connection, as any malformed frame does, before it reaches *callback*.
 
         :param callback: The function to call, having the signature
                                 callback(channel, method, properties, body)
@@ -423,6 +434,11 @@ class Channel:
         consumer_tag to the consumer callback. If you do not pass in a consumer_tag, one will be
         automatically generated for you. Returns the consumer tag.
 
+        A delivery whose headers nest tables and arrays more than 32 deep never reaches
+        *on_message_callback*. While the consumer is active on an open channel, the delivery is
+        logged and, unless *auto_ack* is set, rejected without requeueing, so the queue's
+        dead-letter exchange receives it if one is configured.
+
         For more information on basic_consume, see:
         Tutorial 2 at https://www.rabbitmq.com/getstarted.html
         https://www.rabbitmq.com/confirms.html
@@ -462,20 +478,28 @@ class Channel:
             raise exceptions.DuplicateConsumerTag(consumer_tag)
 
         self._consumers[consumer_tag] = on_message_callback
+        if auto_ack:
+            self._auto_ack_consumers.add(consumer_tag)
 
         rpc_callback: Callable[
             ...,
             Any] | None = self._on_eventok if callback is None else callback
 
-        self._rpc(
-            spec.Basic.Consume(queue=queue,
-                               consumer_tag=consumer_tag,
-                               no_ack=auto_ack,
-                               exclusive=exclusive,
-                               arguments=arguments or {}), rpc_callback,
-            [(spec.Basic.ConsumeOk, {
-                'consumer_tag': consumer_tag
-            })])
+        try:
+            self._rpc(
+                spec.Basic.Consume(queue=queue,
+                                   consumer_tag=consumer_tag,
+                                   no_ack=auto_ack,
+                                   exclusive=exclusive,
+                                   arguments=arguments or {}), rpc_callback,
+                [(spec.Basic.ConsumeOk, {
+                    'consumer_tag': consumer_tag
+                })])
+        except Exception:
+            # Nothing was sent, so the broker never saw this consumer (#1900).
+            del self._consumers[consumer_tag]
+            self._auto_ack_consumers.discard(consumer_tag)
+            raise
 
         return consumer_tag
 
@@ -489,20 +513,23 @@ class Channel:
         """
         return f'ctag{self.channel_number}.{uuid.uuid4().hex}'
 
-    def basic_get(self,
-                  queue: str,
-                  callback: _OnBasicGetCallback,
-                  auto_ack: bool = False) -> None:
+    def basic_get(
+            self,
+            queue: str,
+            callback: _OnBasicGetCallback,
+            auto_ack: bool = False,
+            empty_callback: _OnBasicGetEmptyCallback | None = None) -> None:
         """
         Get a single message from the AMQP broker.
 
-        If you want to be notified of Basic.GetEmpty, use the Channel.add_callback method
-        adding your Basic.GetEmpty callback which should expect only one
-        parameter, frame. Due to implementation details, this cannot be called
-        a second time until the callback is executed.  For more information on
-        basic_get and its parameters, see:
+        *callback* runs with the message, or *empty_callback*, if given, when the queue is empty. This
+        cannot be called again until the broker has answered. For more information on basic_get and
+        its parameters, see:
 
         https://www.rabbitmq.com/amqp-0-9-1-reference.html#basic.get
+
+        A message whose headers nest tables and arrays more than 32 deep closes the connection, as
+        any malformed frame does, before it reaches the caller.
 
         :param queue: The queue from which to get a message. Use the empty
             string to specify the most recent server-named queue for this
@@ -514,13 +541,21 @@ class Channel:
             - properties: pika.spec.BasicProperties
             - body: bytes
         :param auto_ack: Tell the broker to not expect a reply
+        :param empty_callback: Called with the Basic.GetEmpty method frame if the queue is empty.
+            Prefer it to a Basic.GetEmpty callback added with `add_callback`, which stays
+            registered if this call raises and can fire for a later get.
         :raises ValueError:
+        :raises ChannelWrongStateError: if the channel is not open.
         """
         validators.require_string(queue, 'queue')
         validators.require_callback(callback)
+        if empty_callback is not None:
+            validators.require_callback(empty_callback, 'empty_callback')
+        self._raise_if_not_open()
         if self._on_getok_callback is not None:
             raise exceptions.DuplicateGetOkCallback()
         self._on_getok_callback = callback
+        self._on_getempty_callback = empty_callback
 
         # TODO Strangely, not using _rpc for the synchronous Basic.Get. Would
         # need to extend _rpc to handle Basic.GetOk method, header, and body
@@ -553,7 +588,7 @@ class Channel:
     def basic_publish(self,
                       exchange: str,
                       routing_key: str,
-                      body: bytes,
+                      body: bytes | str,
                       properties: spec.BasicProperties | None = None,
                       mandatory: bool = False) -> None:
         """
@@ -569,6 +604,12 @@ class Channel:
         :param properties: Basic.properties
         :param mandatory: The mandatory flag
         :raises TypeError: if *body* is not `bytes` or `str`, or a header key is not a string
+        :raises ValueError: if the headers nest tables and arrays more than 32 deep.
+        :raises pika.exceptions.AMQPError: if a header key or value cannot be encoded, such as
+            `UnencodableStringError` for a lone surrogate, `ShortStringTooLong`,
+            `UnencodableIntegerError` (including `UnencodableLongError`), `UnencodableFloatError`,
+            `UnencodableDecimalError`, `UnencodableTimestampError`, or
+            `UnsupportedAMQPFieldException`
         """
         self._raise_if_not_open()
         self._publish_marshaled(
@@ -703,11 +744,18 @@ class Channel:
         :param reply_code: The reason code to send to broker
         :param reply_text: The reason text to send to broker
         :raises ChannelWrongStateError: if channel is closed or closing
+        :raises ShortStringTooLong: if *reply_text* encodes to more than 255 bytes; the channel's
+            state is unchanged.
         """
         if self.is_closed or self.is_closing:
             # Whoever is calling `close` might expect the on-channel-close-cb
             # to be called, which won't happen when it's already closed.
             self._raise_if_not_open()
+
+        close_method = spec.Channel.Close(reply_code, reply_text, 0, 0)
+        # Validate encoding before mutating state or cancelling consumers so an
+        # unencodable close reason leaves the channel open.
+        close_method.encode()
 
         # If channel is OPENING, we will transition it to CLOSING state,
         # causing the _on_openok method to suppress the OPEN state transition
@@ -729,8 +777,32 @@ class Channel:
         # ChannelWrongStateError exception from basic_cancel
         self._set_state(self.CLOSING)
 
-        self._rpc(spec.Channel.Close(reply_code, reply_text, 0, 0),
-                  self._on_closeok, [spec.Channel.CloseOk])
+        self._rpc(close_method, self._on_closeok, [spec.Channel.CloseOk])
+
+    def _close_now(self, reply_code: int, reply_text: str) -> None:
+        """
+        Send Channel.Close at once, ahead of an RPC still awaiting its reply.
+
+        Unlike `close`, consumers are not cancelled first, and the RPCs queued behind the
+        outstanding one are dropped unsent, so their callbacks never run; the channel's close
+        callbacks report the close.
+
+        :param reply_code: The reason code to send to broker
+        :param reply_text: The reason text to send to broker
+        :raises ChannelWrongStateError: if channel is closed or closing
+        """
+        if self.is_closed or self.is_closing:
+            self._raise_if_not_open()
+
+        LOGGER.info('Closing channel (%s) at once: %r on %s', reply_code,
+                    reply_text, self)
+        self._closing_reason = exceptions.ChannelClosedByClient(
+            reply_code, reply_text)
+        self._blocked.clear()
+        self._set_state(self.CLOSING)
+        self.callbacks.add(self.channel_number, spec.Channel.CloseOk,
+                           self._on_closeok)
+        self._send_method(spec.Channel.Close(reply_code, reply_text, 0, 0))
 
     def confirm_delivery(
             self,
@@ -758,6 +830,18 @@ class Channel:
             the previously registered ``ack_nack_callback`` rather than adding
             an additional one. Only the most recently registered callback
             receives ``Basic.Ack``/``Basic.Nack`` notifications.
+        """
+        self._select_confirms(ack_nack_callback, callback)
+
+    def _select_confirms(self,
+                         ack_nack_callback: _OnAckNackCallback,
+                         callback: _OnConfirmDeliveryCallback | None,
+                         on_sent: Callable[[], None] | None = None) -> None:
+        """
+        Do the work of `confirm_delivery`, calling *on_sent* once Confirm.Select is written.
+
+        The Select waits behind any synchronous RPC still awaiting its reply, while publishes do
+        not, so the broker numbers delivery tags from the publish after *on_sent* runs.
         """
         if not callable(ack_nack_callback):
             # confirm_deliver requires a callback; it's meaningless
@@ -789,7 +873,7 @@ class Channel:
         self._on_ack_nack_callback = ack_nack_callback
 
         self._rpc(spec.Confirm.Select(nowait), callback,
-                  [spec.Confirm.SelectOk] if not nowait else [])
+                  [spec.Confirm.SelectOk] if not nowait else [], on_sent)
 
     @property
     def consumer_tags(self) -> list[str]:
@@ -875,7 +959,7 @@ class Channel:
 
     def exchange_delete(
             self,
-            exchange: str | None = None,
+            exchange: str | bytes,
             if_unused: bool = False,
             callback: _OnExchangeDeleteCallback | None = None) -> None:
         """
@@ -886,9 +970,12 @@ class Channel:
         :param callback: callback(pika.frame.Method) for method Exchange.DeleteOk
         :returns:``None``. Method frame from the Exchange.Delete-ok response is delivered to
             ``callback`` when synchronous (no ok frame in nowait mode).
+        :raises TypeError: if *exchange* is neither a str nor bytes, or *callback* is not callable
+            and not ``None``.
         :raises ValueError:
         """
         self._raise_if_not_open()
+        validators.require_name(exchange, 'exchange')
         nowait = validators.rpc_completion_callback(callback)
         return self._rpc(spec.Exchange.Delete(0, exchange, if_unused,
                                               nowait), callback,
@@ -896,8 +983,8 @@ class Channel:
 
     def exchange_unbind(
             self,
-            destination: str | None = None,
-            source: str | None = None,
+            destination: str | bytes,
+            source: str | bytes,
             routing_key: str = '',
             arguments: dict[str, Any] | None = None,
             callback: _OnExchangeUnbindCallback | None = None) -> None:
@@ -911,9 +998,13 @@ class Channel:
         :param callback: callback(pika.frame.Method) for method Exchange.UnbindOk
         :returns:``None``. Method frame from the Exchange.Unbind-ok response is delivered to
             ``callback`` when synchronous (no ok frame in nowait mode).
+        :raises TypeError: if *destination* or *source* is neither a str nor bytes, or *callback* is
+            not callable and not ``None``.
         :raises ValueError:
         """
         self._raise_if_not_open()
+        validators.require_name(destination, 'destination')
+        validators.require_name(source, 'source')
         nowait = validators.rpc_completion_callback(callback)
         return self._rpc(
             spec.Exchange.Unbind(0, destination, source, routing_key, nowait,
@@ -1088,7 +1179,7 @@ class Channel:
 
     def queue_unbind(self,
                      queue: str,
-                     exchange: str | None = None,
+                     exchange: str | bytes,
                      routing_key: str | None = None,
                      arguments: dict[str, Any] | None = None,
                      callback: _OnQueueUnbindCallback | None = None) -> None:
@@ -1102,10 +1193,13 @@ class Channel:
         :param callback: callback(pika.frame.Method) for method Queue.UnbindOk
         :returns:``None``. Method frame from the Queue.Unbind-ok response is delivered to
             ``callback`` when provided.
+        :raises TypeError: if *queue* is not a str, *exchange* is neither a str nor bytes, or
+            *callback* is not callable and not ``None``.
         :raises ValueError:
         """
         self._raise_if_not_open()
         validators.require_string(queue, 'queue')
+        validators.require_name(exchange, 'exchange')
         validators.rpc_completion_callback(callback)
         if routing_key is None:
             routing_key = queue
@@ -1182,7 +1276,7 @@ class Channel:
         """
         For internal use only (e.g., Connection needs to remove closed channels from its channel
         container). Pass a callback function that will be called when the channel is being cleaned
-        up after all channel-close callbacks callbacks.
+        up, possibly during a close callback that reuses its number.
 
         :param callback: The callback to call, having the
             signature: callback(channel)
@@ -1195,13 +1289,19 @@ class Channel:
 
     def _cleanup(self) -> None:
         """Remove all consumers and any callbacks for the channel."""
-        self.callbacks.process(self.channel_number,
-                               self._ON_CHANNEL_CLEANUP_CB_KEY, self, self)
-        self._consumers = {}
-        self._cancelled = set()
-        self._nowait_cancelled = deque()
-        self.callbacks.cleanup(str(self.channel_number))
-        self._cookie = None
+        callbacks = self.callbacks
+        # A close callback may reuse this number before the final cleanup.
+        self.callbacks = CallbackManager()
+        try:
+            callbacks.process(self.channel_number,
+                              self._ON_CHANNEL_CLEANUP_CB_KEY, self, self)
+        finally:
+            self._consumers = {}
+            self._auto_ack_consumers = set()
+            self._cancelled = set()
+            self._nowait_cancelled = deque()
+            callbacks.cleanup(str(self.channel_number))
+            self._cookie = None
 
     def _cleanup_consumer_ref(self, consumer_tag: str) -> None:
         """
@@ -1210,6 +1310,7 @@ class Channel:
         :param consumer_tag: The consumer tag to cleanup
         """
         self._consumers.pop(consumer_tag, None)
+        self._auto_ack_consumers.discard(consumer_tag)
         self._cancelled.discard(consumer_tag)
 
     def _retain_cancelled_tag(self, consumer_tag: str) -> None:
@@ -1360,6 +1461,7 @@ class Channel:
 
         # AMQP 0.9.1 requires CloseOk response to Channel.Close;
         self._send_method(spec.Channel.CloseOk())
+        self._close_ok_sent = True
 
         # Save the details, possibly overriding user-provided values if
         # user-initiated close is pending (in which case they will be provided
@@ -1442,6 +1544,22 @@ class Channel:
             LOGGER.error('Unexpected delivery: %r', method_frame)
             return
 
+        if header_frame.decode_error is not None:
+            # Requeueing would redeliver it to every consumer of the queue in turn.
+            delivery_tag = method_frame.method.delivery_tag
+            auto_ack = consumer_tag in self._auto_ack_consumers
+            LOGGER.error(
+                'Discarding delivery %s to consumer %s on channel %i from '
+                'exchange %r with routing key %r%s: %s', delivery_tag,
+                consumer_tag, self.channel_number, method_frame.method.exchange,
+                method_frame.method.routing_key,
+                '' if auto_ack else ', rejected without requeueing',
+                header_frame.decode_error)
+            if not auto_ack:
+                assert delivery_tag is not None
+                self.basic_reject(delivery_tag, requeue=False)
+            return
+
         self._consumers[consumer_tag](self, method_frame.method,
                                       header_frame.properties, body)
 
@@ -1480,13 +1598,16 @@ class Channel:
 
     def _on_getempty(self, method_frame: frame.Method) -> None:
         """
-        When we receive an empty reply do nothing but log it.
+        End the pending get and run its *empty_callback*, if any.
 
         :param method_frame: The method frame received
         """
         LOGGER.debug('Received Basic.GetEmpty: %r', method_frame)
-        if self._on_getok_callback is not None:
-            self._on_getok_callback = None
+        self._on_getok_callback = None
+        empty_callback, self._on_getempty_callback = (
+            self._on_getempty_callback, None)
+        if empty_callback is not None:
+            empty_callback(method_frame)
 
     def _on_getok(self, method_frame: frame.Method, header_frame: frame.Header,
                   body: bytes) -> None:
@@ -1497,9 +1618,12 @@ class Channel:
         :param header_frame: The header frame received
         :param body: The body received
         """
+        if header_frame.decode_error is not None:
+            raise header_frame.decode_error
         if self._on_getok_callback is not None:
             callback = self._on_getok_callback
             self._on_getok_callback = None
+            self._on_getempty_callback = None
             callback(self, method_frame.method, header_frame.properties, body)
         else:
             LOGGER.error('Basic.GetOk received with no active callback')
@@ -1533,6 +1657,8 @@ class Channel:
         :param header_frame: The content header frame
         :param body: The message body
         """
+        if header_frame.decode_error is not None:
+            raise header_frame.decode_error
         if not self.callbacks.process(self.channel_number, '_on_return', self,
                                       self, method_frame.method,
                                       header_frame.properties, body):
@@ -1589,14 +1715,13 @@ class Channel:
             else:
                 LOGGER.debug('Ignoring drained blocked method: %s', method)
 
-    def _rpc(
-        self,
-        method: amqp_object.Method,
-        callback: Callable[..., Any] | None = None,
-        acceptable_replies: Sequence[type[amqp_object.Method] |
-                                     tuple[type[amqp_object.Method],
-                                           dict[str, Any]]] | None = None
-    ) -> None:
+    def _rpc(self,
+             method: amqp_object.Method,
+             callback: Callable[..., Any] | None = None,
+             acceptable_replies: Sequence[type[amqp_object.Method] |
+                                          tuple[type[amqp_object.Method],
+                                                dict[str, Any]]] | None = None,
+             on_sent: Callable[[], None] | None = None) -> None:
         """
         Make a synchronous channel RPC call for a synchronous method frame.
 
@@ -1614,6 +1739,8 @@ class Channel:
         :param callback: The callback for the RPC response
         :param acceptable_replies: A (possibly empty) sequence of
             replies this RPC call expects or None
+        :param on_sent: Called once *method* is written, which for an enqueued request is when
+            `_on_synchronous_complete` sends it; it must not raise, since the frame is already sent
         """
         assert method.synchronous, (
             f'Only synchronous-capable methods may be used with _rpc: {method!r}'
@@ -1639,10 +1766,13 @@ class Channel:
 
         # If the channel is blocking, add subsequent commands to our stack
         if self._blocking:
+            # Raise an encode error here; sent later, it would abort the connection (#1899).
+            method.encode()
             LOGGER.debug(
                 'Already in blocking state, so enqueueing method %s; '
                 'acceptable_replies=%r', method, acceptable_replies)
-            self._blocked.append([method, callback, acceptable_replies])
+            self._blocked.append(
+                [method, callback, acceptable_replies, on_sent])
             return
 
         # Note: _send_method can throw exceptions if there are framing errors
@@ -1650,6 +1780,8 @@ class Channel:
         # from being set if an exception is thrown. This also prevents
         # acceptable_replies registering callbacks when exceptions are thrown
         self._send_method(method)
+        if on_sent is not None:
+            on_sent()
 
         # If acceptable replies are set, add callbacks
         if acceptable_replies:
@@ -1746,7 +1878,8 @@ class ContentFrameAssembler:
         self._method_frame: frame.Method | None = None
         self._header_frame: frame.Header | None = None
         self._seen_so_far = 0
-        self._body_fragments: list[bytes] = []
+        self._body: bytes | io.BytesIO | None = None
+        self._body_capacity = 0
 
     def process(
         self, frame_value: frame.Frame
@@ -1779,8 +1912,13 @@ class ContentFrameAssembler:
         """Invoked when all of the message has been received."""
         assert self._method_frame is not None
         assert self._header_frame is not None
-        content = (self._method_frame, self._header_frame,
-                   b''.join(self._body_fragments))
+        if self._body is None:
+            body = b''
+        elif isinstance(self._body, bytes):
+            body = self._body
+        else:
+            body = self._body.getvalue()
+        content = (self._method_frame, self._header_frame, body)
         self._reset()
         return content
 
@@ -1796,13 +1934,29 @@ class ContentFrameAssembler:
         :raises: pika.exceptions.BodyTooLongError
         """
         self._seen_so_far += len(body_frame.fragment)
-        self._body_fragments.append(body_frame.fragment)
         assert self._header_frame is not None
-        if self._seen_so_far == self._header_frame.body_size:
-            return self._finish()
         if self._seen_so_far > self._header_frame.body_size:
             raise exceptions.BodyTooLongError(self._seen_so_far,
                                               self._header_frame.body_size)
+        if self._body is None:
+            self._body = body_frame.fragment
+        else:
+            if isinstance(self._body, bytes):
+                first, self._body = self._body, io.BytesIO()
+                self._body.write(first)
+                self._body_capacity = len(first)
+            if self._seen_so_far > self._body_capacity:
+                # Doubling bounds the copies; the cap keeps memory near what arrived, not what the
+                # header claims (GHSA-r5q5).
+                self._body_capacity = min(self._header_frame.body_size,
+                                          2 * self._seen_so_far)
+                position = self._body.tell()
+                self._body.seek(self._body_capacity - 1)
+                self._body.write(b'\0')
+                self._body.seek(position)
+            self._body.write(body_frame.fragment)
+        if self._seen_so_far == self._header_frame.body_size:
+            return self._finish()
         return None
 
     def _reset(self) -> None:
@@ -1810,4 +1964,5 @@ class ContentFrameAssembler:
         self._method_frame = None
         self._header_frame = None
         self._seen_so_far = 0
-        self._body_fragments = []
+        self._body = None
+        self._body_capacity = 0

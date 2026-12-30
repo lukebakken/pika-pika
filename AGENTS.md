@@ -13,7 +13,7 @@ pika is a pure-Python implementation of the AMQP 0-9-1 protocol.
 ```
 pika/                   # library source
 pika/adapters/          # connection adapters (asyncio, blocking, gevent,
-                        #   select, tornado, twisted)
+                        #   select, thread_safe, tornado, twisted)
 pika/adapters/utils/    # adapter internals (io_services_utils, nbio_interface,
                         #   connection_workflow, selector_ioloop_adapter)
 pika/spec.py            # auto-generated AMQP spec (see below)
@@ -23,6 +23,7 @@ tests/typing/           # type-checker fixtures (checked by hatch run typecheck)
 utils/codegen.py        # code generator for pika/spec.py
 utils/regen_spec.py     # regenerate/verify pika/spec.py (hatch run spec-regen)
 utils/measure_close_loss.py  # reproduces the close-loss figures in the docs
+utils/benchmark_prefilled_drain.py  # compares two pika sources draining a prefilled queue
 .ci/                    # release and docs helpers, plus the CI broker configs
 .ci/release.py          # the release CLI: one operation per step (see RELEASE.md)
 .ci/docs_site.py        # docs-site deploy helper (alias policy, verification)
@@ -44,7 +45,7 @@ Record each piece of rationale once and link to it from elsewhere.
 
 These rules govern text a change adds or edits. Existing text is in scope only
 for a dedicated cleanup pass, and such a pass states which pull requests it
-covers. This file is the first such pass, over itself.
+covers.
 
 ### Pull requests, commits, and replies
 
@@ -171,7 +172,7 @@ Read the relevant page before changing that area.
 
 - `docs/internal/release.md` - how a release is driven and verified, the designs that were tried and rejected, why `RELEASE.md` states only the procedure, and the two known gaps.
 - `docs/internal/docs-site.md` - runbooks for the published site that are not part of cutting a release: standing it up, the ReadTheDocs redirects, rebuilding `gh-pages`, and pruning pre-release versions.
-- `docs/internal/thread-safe-connection.md` - how `pika.Connection` dispatches callbacks, the back-pressure that bounds it, the broker measurements behind the publisher-confirm contract, and what a close guarantees: the cancel-drain-close order, why every wait is bounded by liveness rather than a clock, and where this diverges from the Java client.
+- `docs/internal/thread-safe-connection.md` - how `pika.Connection` dispatches callbacks, the back-pressure that bounds it and its publishers, the broker measurements behind the publisher-confirm contract, and what a close guarantees: the cancel-drain-close order, why every wait is bounded by liveness rather than a clock, and where this diverges from the Java client.
 
 ## Code style
 
@@ -270,12 +271,14 @@ Read the file for detail.
   the modern and legacy matrices, builds the docs, gates on
   `tests-passed`, and publishes the `dev` docs.
 - `_test.yaml` - the matrix itself, Linux and Windows crossed with each Python
-  version and TLS on and off; `workflow_call` only. macOS runs as a separate
-  non-blocking job in `main.yaml`.
+  version and TLS on and off; `workflow_call` only.
+- `macos.yaml` - the macOS leg, weekly and on `workflow_dispatch`; never
+  gates a merge. Why and how to dispatch it: `.ci/README.md`.
 - `yapf.yaml`, `lint.yaml`, `mypy.yaml` - the style and type gates, pinned to
-  Python 3.10. `mypy.yaml` runs a three-OS matrix and needs `tornado` and
-  `twisted` installed so mypy can resolve the optional-dependency types; pruning
-  them from the env breaks `typecheck`.
+  Python 3.10. `mypy.yaml` runs on Linux and Windows, plus a Linux leg with
+  `--platform darwin`. It needs `tornado` and `twisted` installed so mypy can
+  resolve the optional-dependency types; pruning them from the env breaks
+  `typecheck`.
 - `examples`, a job in `main.yaml` - runs every example against the Linux
   broker with `PIKA_CI_EXAMPLES=true`. It is in the `tests-passed` needs list.
 - `codegen.yaml` - `spec-check`, not path-filtered, for two reasons: a skipped
@@ -283,8 +286,7 @@ Read the file for detail.
   unconditionally also catches a hand-edited `spec.py`.
 - `docs.yaml` - `hatch run docs:build`; `workflow_call` only.
 - `deploy-docs.yaml` - manual entry point for publishing the site. The
-  automated paths do not go through it, whatever `_deploy-docs.yaml`'s header
-  comment says.
+  automated paths call `_deploy-docs.yaml` directly.
 - `validate-docs-deploy`, a job in `main.yaml` - exercises the publish path on
   every pull request without pushing, and is in the `tests-passed` needs list,
   so it can fail a pull request from `_deploy-docs.yaml` rather than from

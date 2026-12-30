@@ -34,6 +34,8 @@ for i in range(5):
 conn.close()
 ```
 
+Each blocking method takes a `timeout` in seconds, or `None` to wait without a limit; a timeout longer than `threading.TIMEOUT_MAX`, such as infinity, also means no limit. A NaN timeout raises `ValueError` before the call sends anything, except in `close` and `abort`, which give a NaN or negative timeout only the close handshake's one-second floor.
+
 ## Consumer threading model
 
 The `on_message_callback` registered with `basic_consume` is dispatched on a per-channel worker thread. This means:
@@ -43,6 +45,8 @@ The `on_message_callback` registered with `basic_consume` is dispatched on a per
 - Messages are delivered to the callback in order (single worker thread per channel)
 - Acknowledging and publishing (`basic_ack`, `basic_nack`, `basic_reject`, `basic_publish`) are safe to call from within the callback
 - `close()` is the one method that is not: see [What a close does to queued callbacks](#what-a-close-does-to-queued-callbacks)
+
+Four callbacks run on the IOLoop thread instead: `basic_publish`'s `on_publish`, `on_close_callback`, `on_open_error_callback`, and anything passed to `add_callback_threadsafe`. Do not block in them. A blocking call there that would wait for the calling IOLoop thread, on the same connection or through another connection whose IOLoop is waiting for this one, raises `RuntimeError` instead of deadlocking; `close()` and `abort()` in that position start the close and return without waiting.
 
 ## What happens when your callback raises
 
@@ -57,6 +61,14 @@ Handle the exception inside your callback, then, because that is the only place 
 
 A flag your callback checks on entry is enough to stop *processing* the rest of a backlog, and a flag the thread that owns the connection watches is how to shut down from a callback, since `close()` from inside one is the call that does not work, for the reason given in [What a close does to queued callbacks](#what-a-close-does-to-queued-callbacks). #1754 covers giving the application a way to observe a raising callback rather than having to catch everything itself.
 
+## When a blocking call times out
+
+A blocking call that raises `TimeoutError` also closes its channel with reply code 406 (`PRECONDITION_FAILED`). The `Channel.Close` goes out at once rather than behind the call that timed out, and consumers are not cancelled first. This follows the Java client's main branch (rabbitmq/rabbitmq-java-client@6af538aeb, not in a release yet); the released Java and .NET clients only stop waiting.
+
+Without the close, the calls other threads queued behind the timed-out one would go out once its late reply arrived, and the timed-out request could take effect with nobody left to receive it: a message `basic_get` fetched, or a consumer `basic_consume` registered. With it, the calls still queued when the close goes out are never sent: each raises the close reason once the broker confirms the close, or `TimeoutError` if its own timeout expires first, and a call made after the close raises `ChannelWrongStateError`. The late reply reaches nobody, and the broker requeues every message the channel had not acknowledged, including one a timed-out `basic_get` fetched; a message fetched with `auto_ack=True` is lost. A request the broker has already carried out, such as a `queue_declare`, stays done.
+
+Until the broker confirms the close, a delivery that arrives is discarded, and an acknowledgement is dropped with a warning, so the broker redelivers those messages too. Open a new channel to carry on.
+
 ## What a close does to queued callbacks
 
 `Connection.close` and `Channel.close` cancel the channel's consumers, wait for the broker to confirm each cancellation, and then run the callbacks already queued before closing anything. A delivery that has reached the client is therefore passed to your callback, and the acknowledgement that callback issues still reaches the broker. Note that closing a channel or connection cancels its consumers, which is visible to the broker and to anything watching consumer counts.
@@ -66,6 +78,8 @@ All of it is bounded by the `timeout` you pass to `close`, shared across the can
 If the budget runs out before the backlog is done, the close proceeds and a warning names the pool, and messages are lost for an `auto_ack` consumer. The callbacks already queued still run on a daemon thread, but they can no longer acknowledge anything, and deliveries the broker sends after the pool is shut down are discarded without ever reaching a callback. How many depends on `work_queue_maxsize` and on how fast your callback is. Anything unacknowledged is redelivered; with `auto_ack=True` the broker has already discarded its copy, so those are gone. **Pass `timeout=None` if losing none of them matters more than bounding the close**, which is the only setting that guarantees it.
 
 Two cases skip this and behave as they did before 1.5.0, running queued callbacks after the teardown instead: `close()` called from the connection's own IOLoop thread, and `close()` called from inside a delivery or event callback, where waiting for the queue would mean waiting for the calling callback to return. Neither can be fixed on the close path, since the guarantee needs a queue to drain and the caller is sitting in it, so a callback that wants to shut the connection down should set a flag the thread that owns the connection watches and close from there. #1770 covers whether pika should refuse the call instead.
+
+`Connection.close()` is the one method a signal handler may call. Python runs the handler on the main thread, in the middle of whatever that thread was doing, and if that was a `pika.Connection` or channel call, the thread may hold a lock the IOLoop needs. `close()` detects that case and starts the close without waiting for it, as it does from a delivery callback, so the queued callbacks run after the teardown. Other methods called from a handler can hang. To close and wait, have the handler set a flag, or let `KeyboardInterrupt` propagate, and close from the thread that owns the connection.
 
 ## Work queue bounds and back-pressure
 

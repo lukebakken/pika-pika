@@ -688,10 +688,19 @@ class _AsyncTransportBase(AbstractStreamTransport):
     _STATE_ABORTED_BY_USER = 3  # cancel() called
     _STATE_COMPLETED = 4  # done with connection
 
-    _MAX_RECV_BYTES = 4096  # per socket.recv() documentation recommendation
+    _MAX_RECV_BYTES = 1024 * 64
+    _MAX_COALESCED_WRITE_BYTES = 1024 * 64
 
     # Max per consume call to prevent event starvation
     _MAX_CONSUME_BYTES = 1024 * 100
+
+    # Max per produce call to prevent event starvation, checked between sends
+    _MAX_PRODUCE_BYTES = 1024 * 100
+
+    # Write flow control (#1859): four times Netty's defaults, since a Python publisher pays more
+    # to wait and wake; docs/internal/thread-safe-connection.md has the measurements.
+    _WRITE_HIGH_WATER_BYTES = 256 * 1024
+    _WRITE_LOW_WATER_BYTES = 128 * 1024
 
     class RxEndOfFile(OSError):
         """We raise this internally when EOF (empty read) is detected on input."""
@@ -720,6 +729,8 @@ class _AsyncTransportBase(AbstractStreamTransport):
         self._state = self._STATE_ACTIVE
         self._tx_buffers: collections.deque[bytes] = collections.deque()
         self._tx_buffered_byte_count = 0
+        self._tx_buffer_pinned = False
+        self._writing_paused = False
 
     @override
     def abort(self) -> None:
@@ -769,8 +780,24 @@ class _AsyncTransportBase(AbstractStreamTransport):
 
         self._tx_buffers.append(data)
         self._tx_buffered_byte_count += len(data)
+        if (not self._writing_paused and
+                self._tx_buffered_byte_count > self._WRITE_HIGH_WATER_BYTES):
+            self._writing_paused = True
+            if self._protocol is not None:
+                self._protocol.pause_writing()
 
-    def _consume(self) -> None:
+    def _recv_would_block(self, error: OSError) -> bool | None:
+        """
+        Classify an error raised by `recv()` itself.
+
+        :returns: True if consuming should resume on writability, False if it should resume on
+            readability, or None if the error is not would-block.
+        """
+        if error.errno in pika._utils.TRY_IO_AGAIN_SOCK_ERROR_CODES:
+            return False
+        return None
+
+    def _consume(self) -> bool | None:
         """
         Utility method for use by subclasses to ingest data from socket and dispatch it to
         protocol's `data_received()` method until `sock.recv()` would block, per-event data
@@ -779,8 +806,8 @@ class _AsyncTransportBase(AbstractStreamTransport):
         Consumes up to `self._MAX_CONSUME_BYTES` to prevent event starvation or until state becomes
         inactive (e.g., `protocol.data_received()` callback aborts the transport)
 
-        :raises: Whatever the corresponding `sock.recv()` raises, except the "try again" errors,
-            which return
+        :returns: The verdict of `_recv_would_block()` when `recv()` would block, else None
+        :raises: Whatever the corresponding `sock.recv()` raises, except would-block errors
         :raises: Whatever the `protocol.data_received()` callback raises
         :raises _AsyncTransportBase.RxEndOfFile: upon shutdown of input stream
         """
@@ -792,13 +819,18 @@ class _AsyncTransportBase(AbstractStreamTransport):
         while (self._state == self._STATE_ACTIVE and
                bytes_consumed < self._MAX_CONSUME_BYTES):
             try:
-                data = self._sock.recv(self._MAX_RECV_BYTES)
+                # Never ask for more than the budget has left, so a turn
+                # stays within `_MAX_CONSUME_BYTES`.
+                data = self._sock.recv(
+                    min(self._MAX_RECV_BYTES,
+                        self._MAX_CONSUME_BYTES - bytes_consumed))
             except OSError as error:
                 # Checked here, not by callers, so a "try again" error raised by
                 # data_received() is not mistaken for one from recv() (#1819).
-                if error.errno in pika._utils.TRY_IO_AGAIN_SOCK_ERROR_CODES:
+                want_write = self._recv_would_block(error)
+                if want_write is not None:
                     _LOGGER.debug('Recv would block on %s', self._sock)
-                    return
+                    return want_write
                 raise
             bytes_consumed += len(data)
 
@@ -810,20 +842,28 @@ class _AsyncTransportBase(AbstractStreamTransport):
             # The caller that aborts the transport logs a failure here.
             self._protocol.data_received(data)
 
+        return None
+
     def _produce(self) -> None:
         """
         Utility method for use by subclasses to emit data from tx_buffers.
 
-        This method sends chunks from `tx_buffers` until all chunks are exhausted or sending is
-        interrupted by an exception. Maintains integrity of `self.tx_buffers`.
+        This method sends chunks from `tx_buffers` until all chunks are exhausted, at least
+        `self._MAX_PRODUCE_BYTES` have been sent, or sending is interrupted by an exception.
+        Maintains integrity of `self.tx_buffers`.
 
         :raises: whatever the corresponding `sock.send()` raises
         """
         assert self._sock is not None
 
-        while self._tx_buffers:
+        limit = self._coalesce_limit()
+        bytes_produced = 0
+        while self._tx_buffers and bytes_produced < self._MAX_PRODUCE_BYTES:
+            if not self._tx_buffer_pinned:
+                self._coalesce_tx_buffers(limit)
             num_bytes_sent = self._sock.send(self._tx_buffers[0])
-
+            bytes_produced += num_bytes_sent
+            self._tx_buffer_pinned = False
             chunk = self._tx_buffers.popleft()
             if num_bytes_sent < len(chunk):
                 _LOGGER.debug('Partial send, requeing remaining data; %s of %s',
@@ -834,6 +874,41 @@ class _AsyncTransportBase(AbstractStreamTransport):
             assert self._tx_buffered_byte_count >= 0, (
                 '_AsyncTransportBase._produce() tx buffer size underflow',
                 self._tx_buffered_byte_count, self._state)
+            if (self._writing_paused and self._tx_buffered_byte_count
+                    <= self._WRITE_LOW_WATER_BYTES):
+                self._writing_paused = False
+                if self._protocol is not None:
+                    self._protocol.resume_writing()
+
+    def _coalesce_limit(self) -> int:
+        """Return the most bytes to coalesce into one write: half the socket's reported `SO_SNDBUF`,
+        at most 64 KiB, read on each produce because TCP autotuning resizes the buffer (#1864).
+        """
+        assert self._sock is not None
+        sndbuf = self._sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        return min(self._MAX_COALESCED_WRITE_BYTES, sndbuf // 2)
+
+    def _coalesce_tx_buffers(self, limit: int) -> None:
+        """
+        Coalesce queued chunks, up to *limit* bytes, without splitting an existing chunk.
+
+        :param limit: Most bytes to coalesce into one write; see `_coalesce_limit`.
+        """
+        first = self._tx_buffers[0]
+        chunks = [first]
+        byte_count = len(first)
+        buffers = iter(self._tx_buffers)
+        next(buffers)
+        for next_chunk in buffers:
+            if byte_count + len(next_chunk) > limit:
+                break
+            chunks.append(next_chunk)
+            byte_count += len(next_chunk)
+
+        if len(chunks) > 1:
+            for _ in chunks:
+                self._tx_buffers.popleft()
+            self._tx_buffers.appendleft(b''.join(chunks))
 
     @_log_exceptions
     def _deactivate(self) -> None:
@@ -1203,11 +1278,18 @@ class _AsyncSSLTransport(_AsyncTransportBase):
                 self._sock)
 
     @override
+    def _recv_would_block(self, error: OSError) -> bool | None:
+        if isinstance(error, ssl.SSLError) and error.errno in (
+                ssl.SSL_ERROR_WANT_READ, ssl.SSL_ERROR_WANT_WRITE):
+            # WANT_WRITE looks like SSL re-negotiation.
+            return error.errno == ssl.SSL_ERROR_WANT_WRITE
+        return super()._recv_would_block(error)
+
+    @override
     def _consume(self) -> None:
         """
-        [override] Ingest data from socket and dispatch it to protocol until exception occurs
-        (typically ssl.SSLError with SSL_ERROR_WANT_READ/WRITE), per-event data consumption limit is
-        reached, transport becomes inactive, or failure.
+        [override] Ingest data from socket and dispatch it to protocol until `recv()` would block,
+        per-event data consumption limit is reached, transport becomes inactive, or failure.
 
         Update consumer/producer registration.
 
@@ -1216,20 +1298,10 @@ class _AsyncSSLTransport(_AsyncTransportBase):
         assert self._nbio is not None
         assert self._sock is not None
 
-        next_consume_on_readable = True
+        # Want-read/write from `recv()` is classified at the call site (#1829).
+        want_write = super()._consume()
 
-        try:
-            super()._consume()
-        except ssl.SSLError as error:
-            if error.errno == ssl.SSL_ERROR_WANT_READ:
-                _LOGGER.debug('SSL ingester wants read: %s', self._sock)
-            elif error.errno == ssl.SSL_ERROR_WANT_WRITE:
-                # Looks like SSL re-negotiation
-                _LOGGER.debug('SSL ingester wants write: %s', self._sock)
-                next_consume_on_readable = False
-            else:
-                raise  # the readable or writable handler logs and aborts
-        else:
+        if want_write is None:
             if self._state != self._STATE_ACTIVE:
                 # Most likely our protocol's `data_received()` aborted the
                 # transport
@@ -1244,6 +1316,8 @@ class _AsyncSSLTransport(_AsyncTransportBase):
 
             # In case buffered input SSL data records still remain
             self._nbio.add_callback_threadsafe(self._on_socket_readable)
+
+        next_consume_on_readable = not want_write
 
         # Update consumer registration
         if next_consume_on_readable:
@@ -1275,8 +1349,9 @@ class _AsyncSSLTransport(_AsyncTransportBase):
     @override
     def _produce(self) -> None:
         """
-        [override] Emit data from tx_buffers all chunks are exhausted or sending is interrupted by
-        an exception (typically ssl.SSLError with SSL_ERROR_WANT_READ/WRITE).
+        [override] Emit data from tx_buffers until all chunks are exhausted, the per-event byte
+        budget is reached, or sending is interrupted by an exception (typically ssl.SSLError with
+        SSL_ERROR_WANT_READ/WRITE).
 
         Update consumer/producer registration.
 
@@ -1292,19 +1367,20 @@ class _AsyncSSLTransport(_AsyncTransportBase):
         except ssl.SSLError as error:
             if error.errno == ssl.SSL_ERROR_WANT_READ:
                 # Looks like SSL re-negotiation
+                # OpenSSL requires a retried SSL_write to repeat the same bytes and length.
+                self._tx_buffer_pinned = True
                 _LOGGER.debug('SSL emitter wants read: %s', self._sock)
                 next_produce_on_writable = False
             elif error.errno == ssl.SSL_ERROR_WANT_WRITE:
+                self._tx_buffer_pinned = True
                 _LOGGER.debug('SSL emitter wants write: %s', self._sock)
                 next_produce_on_writable = True
             else:
                 raise  # the readable or writable handler logs and aborts
         else:
-            # No exception, so everything must have been written to the socket
-            assert not self._tx_buffers, (
-                ('_AsyncSSLTransport._produce(): no exception from parent '
-                 'class, but data remains in _tx_buffers.'),
-                len(self._tx_buffers))
+            if self._tx_buffers:
+                # The byte budget ran out; resume on the next writability.
+                next_produce_on_writable = True
 
         # Update producer registration
         if self._tx_buffers:

@@ -5,7 +5,7 @@ adapter, it attempts to remain true to the asynchronous RPC nature of the AMQP p
 server sent RPC commands.
 
 The user facing classes in the module consist of the
-:py[`BlockingConnection`][pika.adapters.blocking_connection.BlockingConnection]
+[`BlockingConnection`][pika.adapters.blocking_connection.BlockingConnection]
 and the [`BlockingChannel`][pika.adapters.blocking_connection.BlockingChannel]
 classes.
 """
@@ -987,6 +987,11 @@ class BlockingConnection:
         manage the channel numbers.
 
         :param channel_number: optional channel number to use
+        :raises InvalidChannelNumber: if *channel_number* is neither `None` nor an `int`, or is a
+            `bool`.
+        :raises ValueError: if a non-zero *channel_number* is outside 1 to
+            `pika.channel.MAX_CHANNELS` or belongs to a channel that is not closed.
+        :raises NoFreeChannels: if opening it would exceed the negotiated `channel_max`.
         """
         with _CallbackResult(self._OnChannelOpenedArgs) as opened_args:
             impl_channel = self._impl.channel(
@@ -1273,9 +1278,9 @@ class _QueueConsumerGeneratorInfo:
 class BlockingChannel:
     """The BlockingChannel implements blocking semantics for most things that
     one would use callback-passing-style for with the
-    :py[`Channel`][pika.channel.Channel] class. In addition,
-    the `BlockingChannel` class implements a :term:`generator` that allows
-    you to :doc:`consume messages </examples/blocking_consumer_generator>`
+    [`Channel`][pika.channel.Channel] class. In addition,
+    the `BlockingChannel` class implements a generator that allows
+    you to [consume messages](../../examples/blocking_consumer_generator.md)
     without using callbacks.
 
     Example of creating a BlockingChannel::
@@ -1445,6 +1450,8 @@ class BlockingChannel:
 
         if self.is_closed and isinstance(self._closing_reason,
                                          exceptions.ChannelClosedByBroker):
+            self._connection._server_channel_closures.remove(
+                self._closing_reason)
             raise self._closing_reason
 
     def _on_puback_message_returned(self, channel: pika.channel.Channel,
@@ -2087,10 +2094,12 @@ class BlockingChannel:
         :yields: tuple(spec.Basic.Deliver, spec.BasicProperties, bytes)
 
         :raises ValueError: if consumer-creation parameters don't match those
-            of the existing queue consumer generator, if any.
+            of the existing queue consumer generator, if any, or if
+            *inactivity_timeout* is NaN.
             NEW in pika 0.10.0
         :raises ChannelClosed: when this channel is closed by broker.
         """
+        validators.not_nan('inactivity_timeout', inactivity_timeout)
         self._impl._raise_if_not_open()
 
         params = (queue, auto_ack, exclusive)
@@ -2355,7 +2364,7 @@ class BlockingChannel:
     def basic_publish(self,
                       exchange: str,
                       routing_key: str,
-                      body: bytes,
+                      body: bytes | str,
                       properties: pika.spec.BasicProperties | None = None,
                       mandatory: bool = False) -> None:
         """
@@ -2563,10 +2572,11 @@ class BlockingChannel:
             self._flush_output(declare_ok_result.is_ready)
             return declare_ok_result.value
 
-    def exchange_delete(self,
-                        exchange: str | None = None,
-                        if_unused: bool = False
-                       ) -> pika.frame.Method[pika.spec.Exchange.DeleteOk]:
+    def exchange_delete(
+        self,
+        exchange: str | bytes,
+        if_unused: bool = False
+    ) -> pika.frame.Method[pika.spec.Exchange.DeleteOk]:
         """
         Delete the exchange.
 
@@ -2614,8 +2624,8 @@ class BlockingChannel:
 
     def exchange_unbind(
         self,
-        destination: str | None = None,
-        source: str | None = None,
+        destination: str | bytes,
+        source: str | bytes,
         routing_key: str = '',
         arguments: dict[str, Any] | None = None
     ) -> pika.frame.Method[pika.spec.Exchange.UnbindOk]:
@@ -2752,7 +2762,7 @@ class BlockingChannel:
     def queue_unbind(
         self,
         queue: str,
-        exchange: str,
+        exchange: str | bytes,
         routing_key: str | None = None,
         arguments: dict[str, Any] | None = None
     ) -> pika.frame.Method[pika.spec.Queue.UnbindOk]:

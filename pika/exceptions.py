@@ -97,6 +97,8 @@ class AuthenticationError(AMQPConnectionError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 1:
+            return super().__repr__()
         return (
             f'{self.__class__.__name__}: Server and client could not negotiate use of the {self.args[0]} '
             f'authentication mechanism{self._host_port_suffix()}')
@@ -123,12 +125,22 @@ class ProbableAccessDeniedError(AMQPConnectionError):
 
 
 class NoFreeChannels(AMQPConnectionError):
+    """No channel number is free within the negotiated `channel_max`; the connection stays open."""
+
+    @override
+    def __init__(self,
+                 *args,
+                 host: str | None = None,
+                 port: int | None = None) -> None:
+        super().__init__(*(args or
+                           ('The connection has run out of free channels',)),
+                         host=host,
+                         port=port)
 
     @override
     def __repr__(self) -> str:
-        return (
-            f'{self.__class__.__name__}: The connection has run out of free channels'
-            f'{self._host_port_suffix()}')
+        detail = self.args[0] if len(self.args) == 1 else self.args
+        return f'{self.__class__.__name__}: {detail}{self._host_port_suffix()}'
 
 
 class ConnectionWrongStateError(AMQPConnectionError):
@@ -267,6 +279,8 @@ class DuplicateConsumerTag(AMQPChannelError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 1:
+            return super().__repr__()
         return (
             f'{self.__class__.__name__}: The consumer tag specified already exists for this '
             f'channel: {self.args[0]}')
@@ -331,6 +345,8 @@ class InvalidChannelNumber(AMQPError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 1:
+            return super().__repr__()
         return f'{self.__class__.__name__}: An invalid channel number has been specified: {self.args[0]}'
 
 
@@ -345,6 +361,8 @@ class UnexpectedFrameError(ProtocolSyntaxError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 1:
+            return super().__repr__()
         return f'{self.__class__.__name__}: Received a frame out of sequence: {self.args[0]!r}'
 
 
@@ -352,6 +370,8 @@ class ProtocolVersionMismatch(ProtocolSyntaxError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 2:
+            return super().__repr__()
         return f'{self.__class__.__name__}: Protocol versions did not match: {self.args[0]!r} vs {self.args[1]!r}'
 
 
@@ -360,9 +380,11 @@ class FrameTooLargeError(AMQPConnectionError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 2:
+            return super().__repr__()
         return (
-            f'{self.__class__.__name__}: Received a frame of {self.args[0]} bytes, above the '
-            f'limit of {self.args[1]} bytes{self._host_port_suffix()}')
+            f'{self.__class__.__name__}: Received a frame with a {self.args[0]}-byte payload, above '
+            f'the limit of {self.args[1]} bytes{self._host_port_suffix()}')
 
 
 class MessageBodyTooLargeError(AMQPConnectionError):
@@ -370,6 +392,8 @@ class MessageBodyTooLargeError(AMQPConnectionError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 2:
+            return super().__repr__()
         return (
             f'{self.__class__.__name__}: Received a message with a {self.args[0]}-byte body, '
             f'above the max_inbound_message_body_size of {self.args[1]} bytes'
@@ -380,6 +404,8 @@ class BodyTooLongError(ProtocolSyntaxError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 2:
+            return super().__repr__()
         return (
             f'{self.__class__.__name__}: Received too many bytes for a message delivery: '
             f'Received {self.args[0]}, expected {self.args[1]}')
@@ -389,6 +415,8 @@ class InvalidFrameError(ProtocolSyntaxError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 1:
+            return super().__repr__()
         return f'{self.__class__.__name__}: Invalid frame received: {self.args[0]!r}'
 
 
@@ -396,14 +424,23 @@ class InvalidFieldTypeException(ProtocolSyntaxError):
 
     @override
     def __repr__(self) -> str:
+        if len(self.args) < 1:
+            return super().__repr__()
         return f'{self.__class__.__name__}: Unsupported field kind {self.args[0]}'
 
 
 class UnsupportedAMQPFieldException(ProtocolSyntaxError):
 
+    # args[0] holds the frame pieces encoded so far, which may carry other headers' values (#1909).
+    @override
+    def __str__(self) -> str:
+        if len(self.args) < 2:
+            return 'Unsupported field kind'
+        return f'Unsupported field kind {type(self.args[1])}'
+
     @override
     def __repr__(self) -> str:
-        return f'{self.__class__.__name__}: Unsupported field kind {type(self.args[1])}'
+        return f'{self.__class__.__name__}: {self}'
 
 
 class MethodNotImplemented(AMQPError):
@@ -434,49 +471,86 @@ class WorkQueueFullError(AMQPConnectionError):
     """
 
 
-class ShortStringTooLong(AMQPError):
+_BOUNDED_INT = 10**300
+
+
+def _bounded_value(value: Any) -> str:
+    """
+    Return `str(value)`, cut after 300 characters with an ellipsis.
+
+    An int is never cut: one of more than 300 digits is given as its size in bits, and a value
+    too large to print at all by its type. An int subclass, such as a `pika.data` marker, is given
+    with its type name, as `ShortInt(40000)`.
+    """
+    if isinstance(value, int):
+        # str() of an int past 4300 digits raises (#1910).
+        name = 'int' if type(value) is int else type(value).__name__
+        if abs(value) >= _BOUNDED_INT:
+            return f'an {name} of {value.bit_length()} bits'
+        if type(value) is int:
+            return str(value)
+        # `int.__index__` reads the stored value, which a subclass's `__int__` cannot change.
+        return f'{name}({int.__index__(value)})'
+    try:
+        text = str(value)
+    except ValueError:
+        # Under _pydecimal, str() of a Decimal with a huge exponent hits the same limit.
+        return f'a {type(value).__name__} too large to print'
+    if len(text) > 300:
+        text = f'{text[:300]}...'
+    # A lone surrogate in the value would make the error text itself
+    # unencodable; escape it so the error can always be logged.
+    return text.encode('utf-8', 'backslashreplace').decode('utf-8')
+
+
+class _UnencodableValueError(AMQPError):
+    """An error about one value that cannot be encoded; its text bounds the value."""
+
+    _DESCRIPTION = ''
+
+    @override
+    def __str__(self) -> str:
+        if not self.args:
+            return self._DESCRIPTION
+        return f'{self._DESCRIPTION}: {_bounded_value(self.args[0])}'
 
     @override
     def __repr__(self) -> str:
-        return (
-            f'{self.__class__.__name__}: AMQP Short String can contain up to 255 bytes: '
-            f'{self.args[0]!s:.300}')
+        return f'{self.__class__.__name__}: {self}'
 
 
-class UnencodableDecimalError(AMQPError):
-
-    @override
-    def __repr__(self) -> str:
-        return (
-            f'{self.__class__.__name__}: decimal.Decimal value has no AMQP decimal '
-            f'representation: {self.args[0]!s:.300}')
+class ShortStringTooLong(_UnencodableValueError):
+    _DESCRIPTION = 'AMQP Short String can contain up to 255 bytes'
 
 
-class UnencodableFloatError(AMQPError):
-
-    @override
-    def __repr__(self) -> str:
-        return (
-            f'{self.__class__.__name__}: float value is not finite, which RabbitMQ '
-            f'cannot decode: {self.args[0]!s:.300}')
+class UnencodableDecimalError(_UnencodableValueError):
+    _DESCRIPTION = 'decimal.Decimal value has no AMQP decimal representation'
 
 
-class UnencodableLongError(AMQPError):
-
-    @override
-    def __repr__(self) -> str:
-        return (
-            f'{self.__class__.__name__}: integer value has no AMQP field-table '
-            f'representation (outside signed 64-bit): {self.args[0]!s:.300}')
+class UnencodableFloatError(_UnencodableValueError):
+    _DESCRIPTION = (
+        'float value is not finite, which RabbitMQ cannot decode, or is a pika.data.Float '
+        'beyond single precision')
 
 
-class UnencodableTimestampError(AMQPError):
+class UnencodableIntegerError(_UnencodableValueError):
+    _DESCRIPTION = 'integer value is outside the range of its AMQP field-table type'
 
-    @override
-    def __repr__(self) -> str:
-        return (
-            f'{self.__class__.__name__}: datetime value has no AMQP timestamp '
-            f'representation (before the Unix epoch): {self.args[0]!s:.300}')
+
+class UnencodableLongError(UnencodableIntegerError):
+    _DESCRIPTION = (
+        'integer value has no AMQP field-table representation (outside signed 64-bit)'
+    )
+
+
+class UnencodableStringError(_UnencodableValueError):
+    _DESCRIPTION = 'string value has no UTF-8 encoding (it contains a lone surrogate)'
+
+
+class UnencodableTimestampError(_UnencodableValueError):
+    _DESCRIPTION = (
+        'datetime value has no AMQP timestamp representation (before the Unix epoch)'
+    )
 
 
 class DuplicateGetOkCallback(ChannelError):

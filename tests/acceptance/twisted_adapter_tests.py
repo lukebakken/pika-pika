@@ -21,6 +21,7 @@ from pika.adapters.twisted_connection import (
 from pika.exceptions import (
     AMQPConnectionError,
     ChannelClosedByBroker,
+    ChannelWrongStateError,
     ConnectionClosedByBroker,
     ConnectionClosedByClient,
     ConsumerCancelled,
@@ -510,6 +511,18 @@ class TwistedChannelTestCase(TestCase):
         self.assertRaises(DuplicateGetOkCallback, self.channel.basic_get,
                           'testqueue')
 
+    def test_basic_get_after_a_synchronous_failure(self):
+        self.pika_channel.basic_get.side_effect = ChannelWrongStateError(
+            'closing')
+        d = self.channel.basic_get(queue='testqueue')
+        self.assertIsNone(self.channel._basic_get_deferred)
+        trapped = []
+        d.addErrback(lambda f: trapped.append(f.trap(ChannelWrongStateError)))
+        self.assertEqual(trapped, [ChannelWrongStateError])
+        self.pika_channel.basic_get.side_effect = None
+        self.channel.basic_get(queue='testqueue')
+        self.assertEqual(self.pika_channel.basic_get.call_count, 2)
+
     @pytest.mark.timeout(5)
     def test_basic_get_empty(self):
         # Verify that the basic_get method works when the queue is empty.
@@ -793,6 +806,14 @@ class TwistedProtocolConnectionTestCase(TestCase):
         self.assertEqual(len(self.conn._calls), 0)
         self.assertFailure(d, RuntimeError)
         assert d.called
+
+    @pytest.mark.timeout(5)
+    def test_channel_raises_impl_error_synchronously(self):
+        self.conn_impl_mock.channel.side_effect = ValueError('already in use')
+        with self.assertRaisesRegex(ValueError, 'already in use'):
+            self.conn.channel(5)
+        self.conn_impl_mock.channel.assert_called_once_with(5, mock.ANY)
+        self.assertEqual(len(self.conn._calls), 0)
 
     def test_dataReceived(self):
         # Verify that the data is transmitted to the callback method.

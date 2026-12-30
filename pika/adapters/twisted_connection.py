@@ -348,6 +348,9 @@ class TwistedChannel:
         Pass a callback function that will be called when a published message is rejected and
         returned by the server via `Basic.Return`.
 
+        A returned message whose headers nest tables and arrays more than 32 deep closes the
+        connection, as any malformed frame does, before it reaches *callback*.
+
         :param callback: The method to call on callback with the
             message as only argument. The message is a named tuple with
             the following attributes
@@ -425,6 +428,11 @@ class TwistedChannel:
         [`ClosableDeferredQueue`][pika.adapters.twisted_connection.ClosableDeferredQueue]. If you do not pass in a
         consumer_tag, one will be automatically generated for you.
 
+        A delivery whose headers nest tables and arrays more than 32 deep never reaches the queue.
+        While the consumer is active on an open channel, the delivery is logged and, unless
+        *auto_ack* is set, rejected without requeueing, so the queue's dead-letter exchange receives
+        it if one is configured.
+
         For more information on basic_consume, see:
         Tutorial 2 at https://www.rabbitmq.com/getstarted.html
         https://www.rabbitmq.com/confirms.html
@@ -500,15 +508,13 @@ class TwistedChannel:
         """
         Get a single message from the AMQP broker.
 
-        Will return If the queue is empty, it will return None.
-        If you want to
-        be notified of Basic.GetEmpty, use the Channel.add_callback method
-        adding your Basic.GetEmpty callback which should expect only one
-        parameter, frame. Due to implementation details, this cannot be called
-        a second time until the callback is executed.  For more information on
-        basic_get and its parameters, see:
+        The returned Deferred fires with None if the queue is empty. This cannot be called again
+        until the broker has answered. For more information on basic_get and its parameters, see:
 
         https://www.rabbitmq.com/amqp-0-9-1-reference.html#basic.get
+
+        A message whose headers nest tables and arrays more than 32 deep closes the connection, as
+        any malformed frame does, before it reaches the caller.
 
         This method wraps
         [`Channel.basic_get`][pika.channel.Channel.basic_get].
@@ -522,7 +528,8 @@ class TwistedChannel:
              - method: pika.spec.Basic.GetOk
              - properties: pika.spec.BasicProperties
              - body: bytes
-            If the queue is empty, None will be returned.
+            If the queue is empty, None will be returned. It fails with `ChannelWrongStateError`
+            if the channel is not open.
         :raises pika.exceptions.DuplicateGetOkCallback:
         """
         if self._basic_get_deferred is not None:
@@ -545,9 +552,10 @@ class TwistedChannel:
 
         d = self._wrap_channel_method('basic_get')(queue=queue,
                                                    auto_ack=auto_ack)
+        # Set before the callbacks, which run at once if the call failed synchronously.
+        self._basic_get_deferred = d
         d.addCallback(create_namedtuple)
         d.addBoth(cleanup_attribute)
-        self._basic_get_deferred = d
         return d
 
     def basic_nack(self,
@@ -578,7 +586,7 @@ class TwistedChannel:
     def basic_publish(self,
                       exchange: str,
                       routing_key: str,
-                      body: bytes,
+                      body: bytes | str,
                       properties: spec.BasicProperties | None = None,
                       mandatory: bool = False) -> defer.Deferred[Any]:
         """
@@ -869,7 +877,7 @@ class TwistedChannel:
         )
 
     def exchange_delete(self,
-                        exchange: str | None = None,
+                        exchange: str | bytes,
                         if_unused: bool = False) -> defer.Deferred[Any]:
         """
         Delete the exchange.
@@ -886,8 +894,8 @@ class TwistedChannel:
 
     def exchange_unbind(
             self,
-            destination: str,
-            source: str,
+            destination: str | bytes,
+            source: str | bytes,
             routing_key: str = '',
             arguments: dict[str, Any] | None = None) -> defer.Deferred[Any]:
         """
@@ -1032,7 +1040,7 @@ class TwistedChannel:
     def queue_unbind(
             self,
             queue: str,
-            exchange: str | None,
+            exchange: str | bytes,
             routing_key: str | None = None,
             arguments: dict[str, Any] | None = None) -> defer.Deferred[Any]:
         """
@@ -1258,10 +1266,21 @@ class TwistedProtocolConnection(protocol.Protocol):
         """
         Create a new channel with the next available channel number or pass in a channel number to
         use. Must be non-zero if you would like to specify but it is recommended that you let Pika
-        manage the channel numbers.
+        manage the channel numbers. An invalid *channel_number*, or a channel beyond the negotiated
+        `channel_max` count, raises from this call rather than failing the returned Deferred.
+
+        A closed channel's number may be reused from `TwistedChannel.on_closed` or an errback of a
+        pending call failed by the channel's close, while the connection remains open.
 
         :param channel_number: The channel number to use, defaults to the next available.
         :returns: a Deferred that fires with an instance of a wrapper around the Pika Channel class.
+        :raises InvalidChannelNumber: if *channel_number* is neither `None` nor an `int`, or is a
+            `bool`.
+        :raises ValueError: if a non-zero *channel_number* is outside 1 to
+            `pika.channel.MAX_CHANNELS` or belongs to a channel that is not closed.
+        :raises NoFreeChannels: if opening it would exceed the negotiated `channel_max`, or if,
+            without *channel_number*, the only free number within it belongs to a closed channel
+            whose close callbacks are running; reuse that one with `channel(ch.channel_number)`.
         """
         d: defer.Deferred[Any] = defer.Deferred()
         self._impl.channel(channel_number, d.callback)

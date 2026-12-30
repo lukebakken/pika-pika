@@ -3,6 +3,8 @@
 """
 
 import copy
+import fractions
+import numbers
 import ssl
 import unittest
 import warnings
@@ -17,6 +19,48 @@ from pika import channel, connection, credentials, spec
 _ALL_PUBLIC_PARAMETERS_PROPERTIES = tuple(
     attr for attr in vars(connection.Parameters) if not attr.startswith('_') and
     issubclass(type(getattr(connection.Parameters, attr)), property))
+
+
+class _NonFloatNaN:
+    """A NaN that is a `numbers.Real` but not a `float`, as numpy's `float32` NaN is."""
+
+    def __eq__(self, other):
+        return False
+
+    def __ne__(self, other):
+        return True
+
+    def __lt__(self, other):
+        return False
+
+    def __le__(self, other):
+        return False
+
+    def __float__(self):
+        return float('nan')
+
+    __hash__ = None
+
+
+numbers.Real.register(_NonFloatNaN)
+
+
+class _NonIntIntegral:
+    """An integer that is a `numbers.Integral` but not an `int`, as numpy's `int64` is."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def __int__(self):
+        return self._value
+
+    __index__ = __int__
+
+    def __lt__(self, other):
+        return self._value < other
+
+
+numbers.Integral.register(_NonIntIntegral)
 
 
 class ChildParameters(connection.Parameters):
@@ -208,6 +252,35 @@ class ParametersTests(ParametersTestsBase):
         with self.assertRaises(ValueError):
             params.blocked_connection_timeout = -40
 
+        with self.assertRaises(ValueError):
+            params.blocked_connection_timeout = float('nan')
+        with self.assertRaises(ValueError):
+            params.blocked_connection_timeout = _NonFloatNaN()
+
+        params.blocked_connection_timeout = fractions.Fraction(1, 4)
+        self.assertIs(type(params.blocked_connection_timeout), float)
+
+        for value in (True, False):
+            with self.assertRaises(TypeError):
+                params.blocked_connection_timeout = value
+        with self.assertRaises(ValueError):
+            params.blocked_connection_timeout = 10**400
+
+    def test_client_properties_rejects_a_table_it_cannot_encode(self):
+        params = connection.Parameters()
+        nested = 1
+        for _ in range(32):
+            nested = {'k': nested}
+        params.client_properties = {'k': nested}
+        self.assertEqual(params.client_properties, {'k': nested})
+        with self.assertRaisesRegex(ValueError, 'more than 32 deep'):
+            params.client_properties = {'k': {'k': nested}}
+        with self.assertRaises(pika.exceptions.UnsupportedAMQPFieldException):
+            params.client_properties = {'k': {1, 2}}
+        with self.assertRaises(pika.exceptions.UnencodableStringError):
+            params.client_properties = {'k': '\ud800'}
+        self.assertEqual(params.client_properties, {'k': nested})
+
     def test_channel_max(self):
         params = connection.Parameters()
 
@@ -328,6 +401,10 @@ class ParametersTests(ParametersTestsBase):
         params.heartbeat = 600
         self.assertEqual(params.heartbeat, 600)
 
+        params.heartbeat = _NonIntIntegral(60)
+        self.assertIs(type(params.heartbeat), int)
+        self.assertEqual(params.heartbeat, 60)
+
         with self.assertRaises(TypeError):
             params.heartbeat = 1.5
 
@@ -395,10 +472,25 @@ class ParametersTests(ParametersTestsBase):
         with self.assertRaises(TypeError):
             params.port = []
 
+        for value in (float('nan'), float('inf')):
+            with self.assertRaises(TypeError):
+                params.port = value
+
         # bool subclasses int; port=True must not silently become 1
         for value in (True, False):
             with self.assertRaises(TypeError):
                 params.port = value
+
+        # Out-of-range ports are rejected, as URLParameters already does,
+        # and the previous value is kept.
+        params.port = 5672
+        for value in (-1, 65536, 99999):
+            with self.assertRaises(ValueError):
+                params.port = value
+            self.assertEqual(params.port, 5672)
+
+        params.port = 65535
+        self.assertEqual(params.port, 65535)
 
     def test_retry_delay(self):
         params = connection.Parameters()
@@ -411,6 +503,22 @@ class ParametersTests(ParametersTestsBase):
 
         with self.assertRaises(TypeError):
             params.retry_delay = '0.1'
+
+        with self.assertRaises(ValueError):
+            params.retry_delay = float('nan')
+        with self.assertRaises(ValueError):
+            params.retry_delay = _NonFloatNaN()
+
+        params.retry_delay = fractions.Fraction(1, 4)
+        self.assertIs(type(params.retry_delay), float)
+
+        for value in (True, False):
+            with self.assertRaises(TypeError):
+                params.retry_delay = value
+
+        for value in (-1, 10**400, fractions.Fraction(10**400, 3)):
+            with self.assertRaises(ValueError):
+                params.retry_delay = value
 
     def test_socket_timeout(self):
         params = connection.Parameters()
@@ -436,10 +544,29 @@ class ParametersTests(ParametersTestsBase):
         with self.assertRaises(ValueError):
             params.socket_timeout = 0
 
+        with self.assertRaises(ValueError):
+            params.socket_timeout = float('nan')
+        with self.assertRaises(ValueError):
+            params.socket_timeout = _NonFloatNaN()
+
         # bool subclasses numbers.Real; True must not silently become 1.0s
         for value in (True, False):
             with self.assertRaises(TypeError):
                 params.socket_timeout = value
+
+    def test_socket_and_stack_timeout_reject_a_value_too_large_for_a_float(
+            self):
+        params = connection.Parameters()
+        for name in ('socket_timeout', 'stack_timeout'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                setattr(params, name, 10**400)
+
+    def test_stack_timeout_rejects_nan(self):
+        params = connection.Parameters()
+        with self.assertRaises(ValueError):
+            params.stack_timeout = float('nan')
+        with self.assertRaises(ValueError):
+            params.stack_timeout = _NonFloatNaN()
 
     def test_stack_timeout_rejects_bool(self):
         params = connection.Parameters()
@@ -508,6 +635,22 @@ class ConnectionParametersTests(ParametersTestsBase):
 
         self.assertIsNotNone(params.ssl_options)
         self.assertEqual(params.port, params.DEFAULT_SSL_PORT)
+
+    def test_deepcopy_with_ssl_options(self):
+        # ssl.SSLContext cannot be copied, so the copy shares the SSLOptions (#1845).
+        ssl_options = connection.SSLOptions(ssl.create_default_context())
+        params = connection.ConnectionParameters(ssl_options=ssl_options)
+
+        params_copy = copy.deepcopy(params)
+
+        self.assertIsNot(params_copy, params)
+        self.assertIs(params_copy.ssl_options, ssl_options)
+        self.assertEqual(params_copy.host, params.host)
+
+    def test_deepcopy_ssl_options_returns_same_instance(self):
+        ssl_options = connection.SSLOptions(ssl.create_default_context())
+
+        self.assertIs(copy.deepcopy(ssl_options), ssl_options)
 
     def test_explicit_ssl_with_explict_port(self):
         params = connection.ConnectionParameters(
@@ -739,6 +882,17 @@ class URLParametersTests(ParametersTestsBase):
         self.assertIsNone(params.ssl_options)
         self.assertEqual(params.port, params.DEFAULT_PORT)
 
+    def test_deepcopy_with_ssl_options(self):
+        # An amqps URL builds SSLOptions around a real SSLContext (#1845).
+        params = connection.URLParameters('amqps://guest:guest@localhost/%2F')
+        assert params.ssl_options is not None
+
+        params_copy = copy.deepcopy(params)
+
+        self.assertIsNot(params_copy, params)
+        self.assertIs(params_copy.ssl_options, params.ssl_options)
+        self.assertEqual(params_copy.host, params.host)
+
     def test_bad_max_inbound_message_body_size_raises_value_error(self):
         for value in ('abc', '0', str(512 * 1024 * 1024 + 1)):
             with self.assertRaises(ValueError, msg=value):
@@ -853,6 +1007,16 @@ class URLParametersTests(ParametersTestsBase):
         self.assertEqual(parameters.virtual_host,
                          pika.URLParameters.DEFAULT_VIRTUAL_HOST)
 
+    def test_rejects_multi_segment_virtual_host(self):
+        for url in ('amqp://myserver.mycompany.com/a/b',
+                    'amqp://myserver.mycompany.com//b'):
+            with self.assertRaisesRegex(ValueError, 'single path segment'):
+                pika.URLParameters(url)
+
+    def test_encoded_slash_virtual_host(self):
+        parameters = pika.URLParameters('amqp://myserver.mycompany.com/a%2Fb')
+        self.assertEqual(parameters.virtual_host, 'a/b')
+
     def test_uses_default_virtual_host_if_only_parameters_provided(self):
         parameters = pika.URLParameters(
             'amqp://myserver.mycompany.com?frame_max=8192&locale=utf8')
@@ -884,6 +1048,13 @@ class URLParametersTests(ParametersTestsBase):
         assert isinstance(parameters.credentials, credentials.PlainCredentials)
         self.assertEqual(parameters.credentials.username, '')
         self.assertEqual(parameters.credentials.password, '')
+
+    def test_blank_query_values_are_rejected(self):
+        for query in ('heartbeat=', 'heartbeat', 'locale=',
+                      'client_properties=', 'ssl_options=', 'tcp_options=',
+                      'unknown_param=', 'heartbeat=&heartbeat=10'):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                pika.URLParameters('amqp://host/?' + query)
 
     def test_url_decodes_username_and_password(self):
         username = '@@@@'

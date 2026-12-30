@@ -9,7 +9,7 @@ import warnings
 from typing import cast
 from unittest import mock
 
-from pika import callback, channel, connection, exceptions, frame, spec
+from pika import callback, channel, connection, data, exceptions, frame, spec
 
 
 class ConnectionTemplate(connection.Connection):
@@ -213,12 +213,11 @@ class ChannelTests(unittest.TestCase):
     def test_basic_ack_channel_closed(self):
         self.assertRaises(exceptions.ChannelWrongStateError, self.obj.basic_ack)
 
-    @mock.patch('pika.spec.Basic.Ack')
     @mock.patch('pika.channel.Channel._send_method')
-    def test_basic_ack_calls_send_method(self, send_method, _unused):
+    def test_basic_ack_calls_send_method(self, send_method):
         self.obj._set_state(self.obj.OPEN)
-        self.obj.basic_ack(1, False)
-        send_method.assert_called_once_with(spec.Basic.Ack(1, False))
+        self.obj.basic_ack(1, True)
+        send_method.assert_called_once_with(spec.Basic.Ack(1, True))
 
     def test_basic_cancel_asynch(self):
         self.obj._set_state(self.obj.OPEN)
@@ -312,6 +311,94 @@ class ChannelTests(unittest.TestCase):
             received, [], 'the delivery reached a callback that cannot '
             'acknowledge it')
         reject.assert_not_called()
+
+    def _undecodable_header(self):
+        header = frame.Header(self.obj.channel_number, 4,
+                              spec.BasicProperties())
+        header.decode_error = data._FieldNestingError('too deep')
+        return header
+
+    def test_undecodable_delivery_is_rejected_without_requeue(self):
+        self.obj._set_state(self.obj.OPEN)
+        received = []
+        with mock.patch.object(self.obj, '_rpc'):
+            self.obj.basic_consume('q',
+                                   lambda *args: received.append(args),
+                                   consumer_tag='ctag0')
+        method = frame.Method(self.obj.channel_number,
+                              spec.Basic.Deliver('ctag0', 7))
+        with mock.patch.object(self.obj,
+                               'basic_reject') as reject, self.assertLogs(
+                                   'pika.channel', 'ERROR') as logs:
+            self.obj._on_deliver(method, self._undecodable_header(), b'body')
+        reject.assert_called_once_with(7, requeue=False)
+        self.assertEqual(received, [])
+        self.assertIn('rejected without requeueing', logs.output[0])
+
+    def test_undecodable_delivery_to_auto_ack_consumer_is_only_discarded(self):
+        self.obj._set_state(self.obj.OPEN)
+        received = []
+        with mock.patch.object(self.obj, '_rpc'):
+            self.obj.basic_consume('q',
+                                   lambda *args: received.append(args),
+                                   auto_ack=True,
+                                   consumer_tag='ctag0')
+        method = frame.Method(self.obj.channel_number,
+                              spec.Basic.Deliver('ctag0', 7))
+        with mock.patch.object(self.obj,
+                               'basic_reject') as reject, self.assertLogs(
+                                   'pika.channel', 'ERROR') as logs:
+            self.obj._on_deliver(method, self._undecodable_header(), b'body')
+        reject.assert_not_called()
+        self.assertEqual(received, [])
+        self.assertNotIn('rejected', logs.output[0])
+
+    def test_reused_consumer_tag_forgets_auto_ack(self):
+        self.obj._set_state(self.obj.OPEN)
+        with mock.patch.object(self.obj, '_rpc'):
+            self.obj.basic_consume('q',
+                                   mock.Mock(),
+                                   auto_ack=True,
+                                   consumer_tag='ctag0')
+            self.obj._cleanup_consumer_ref('ctag0')
+            self.obj.basic_consume('q', mock.Mock(), consumer_tag='ctag0')
+        method = frame.Method(self.obj.channel_number,
+                              spec.Basic.Deliver('ctag0', 7))
+        with mock.patch.object(self.obj,
+                               'basic_reject') as reject, self.assertLogs(
+                                   'pika.channel', 'ERROR'):
+            self.obj._on_deliver(method, self._undecodable_header(), b'body')
+        reject.assert_called_once_with(7, requeue=False)
+
+    def test_decodable_delivery_still_reaches_the_consumer(self):
+        self.obj._set_state(self.obj.OPEN)
+        received = []
+        with mock.patch.object(self.obj, '_rpc'):
+            self.obj.basic_consume('q',
+                                   lambda *args: received.append(args),
+                                   consumer_tag='ctag0')
+        method = frame.Method(self.obj.channel_number,
+                              spec.Basic.Deliver('ctag0', 7))
+        header = frame.Header(self.obj.channel_number, 4,
+                              spec.BasicProperties())
+        with mock.patch.object(self.obj, 'basic_reject') as reject:
+            self.obj._on_deliver(method, header, b'body')
+        reject.assert_not_called()
+        self.assertEqual(len(received), 1)
+
+    def test_undecodable_getok_and_return_raise_the_decode_error(self):
+        self.obj._set_state(self.obj.OPEN)
+        self.obj._on_getok_callback = callback = mock.Mock()
+        header = self._undecodable_header()
+        for handler, method in (
+            (self.obj._on_getok, spec.Basic.GetOk(7, False, '', 'q', 0)),
+            (self.obj._on_return, spec.Basic.Return(312, 'NO_ROUTE', '', 'q')),
+        ):
+            with self.subTest(method=method.NAME), self.assertRaises(
+                    data._FieldNestingError):
+                handler(frame.Method(self.obj.channel_number, method), header,
+                        b'body')
+        callback.assert_not_called()
 
     def test_discarded_deliveries_are_reported_once_on_close(self):
         self.obj._set_state(self.obj.CLOSING)
@@ -803,6 +890,29 @@ class ChannelTests(unittest.TestCase):
                           mock_on_msg_callback, False, False, consumer_tag,
                           None, mock_callback)
 
+    def test_basic_consume_that_fails_to_encode_leaves_no_consumer(self):
+        self.obj._set_state(self.obj.OPEN)
+
+        def encode(_channel_number, method, _content=None):
+            method.encode()
+
+        self.connection._send_method.side_effect = encode
+
+        with self.assertRaises(exceptions.UnsupportedAMQPFieldException):
+            self.obj.basic_consume('test-queue',
+                                   mock.Mock(),
+                                   auto_ack=True,
+                                   consumer_tag='ctag1.0',
+                                   arguments={'x-bad': object()})
+
+        self.assertEqual(self.obj.consumer_tags, [])
+        self.assertEqual(self.obj._auto_ack_consumers, set())
+        self.connection._send_method.side_effect = None
+        self.assertEqual(
+            self.obj.basic_consume('test-queue',
+                                   mock.Mock(),
+                                   consumer_tag='ctag1.0'), 'ctag1.0')
+
     def test_basic_consume_consumers_callback_value(self):
         self.obj._set_state(self.obj.OPEN)
         consumer_tag = 'ctag1.0'
@@ -813,41 +923,43 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(self.obj._consumers[consumer_tag],
                          mock_on_msg_callback)
 
-    @mock.patch('pika.spec.Basic.Consume')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_basic_consume_consumers_rpc_with_no_completion_callback(
-            self, rpc, _unused):
+    def test_basic_consume_consumers_rpc_with_no_completion_callback(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         consumer_tag = 'ctag1.0'
         mock_on_msg_callback = mock.Mock()
         self.obj.basic_consume('test-queue',
                                mock_on_msg_callback,
-                               consumer_tag=consumer_tag)
+                               exclusive=True,
+                               consumer_tag=consumer_tag,
+                               arguments={'x': 1})
         expectation = spec.Basic.Consume(queue='test-queue',
                                          consumer_tag=consumer_tag,
                                          no_ack=False,
-                                         exclusive=False)
+                                         exclusive=True,
+                                         arguments={'x': 1})
         rpc.assert_called_once_with(expectation, self.obj._on_eventok,
                                     [(spec.Basic.ConsumeOk, {
                                         'consumer_tag': consumer_tag
                                     })])
 
-    @mock.patch('pika.spec.Basic.Consume')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_basic_consume_consumers_rpc_with_completion_callback(
-            self, rpc, _unused):
+    def test_basic_consume_consumers_rpc_with_completion_callback(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         consumer_tag = 'ctag1.0'
         mock_on_msg_callback = mock.Mock()
         mock_callback = mock.Mock()
         self.obj.basic_consume('test-queue',
                                mock_on_msg_callback,
+                               auto_ack=True,
                                consumer_tag=consumer_tag,
+                               arguments={'y': 2},
                                callback=mock_callback)
         expectation = spec.Basic.Consume(queue='test-queue',
                                          consumer_tag=consumer_tag,
-                                         no_ack=False,
-                                         exclusive=False)
+                                         no_ack=True,
+                                         exclusive=False,
+                                         arguments={'y': 2})
         rpc.assert_called_once_with(expectation, mock_callback,
                                     [(spec.Basic.ConsumeOk, {
                                         'consumer_tag': consumer_tag
@@ -865,34 +977,41 @@ class ChannelTests(unittest.TestCase):
         self.obj.basic_get('test-queue', mock_callback)
         self.assertEqual(self.obj._on_getok_callback, mock_callback)
 
-    @mock.patch('pika.spec.Basic.Get')
     @mock.patch('pika.channel.Channel._send_method')
-    def test_basic_get_send_method_called(self, send_method, _unused):
+    def test_basic_get_send_method_called(self, send_method):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
         self.obj.basic_get('test-queue', mock_callback)
         send_method.assert_called_once_with(
             spec.Basic.Get(queue='test-queue', no_ack=False))
 
-    @mock.patch('pika.spec.Basic.Get')
     @mock.patch('pika.channel.Channel._send_method')
-    def test_basic_get_send_method_called_auto_ack(self, send_method, _unused):
+    def test_basic_get_send_method_called_auto_ack(self, send_method):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
         self.obj.basic_get('test-queue', mock_callback, auto_ack=True)
         send_method.assert_called_once_with(
             spec.Basic.Get(queue='test-queue', no_ack=True))
 
+    @mock.patch('pika.channel.Channel._send_method')
+    def test_basic_get_raises_channel_wrong_state(self, send_method):
+        for state in (self.obj.CLOSED, self.obj.CLOSING, self.obj.OPENING):
+            with self.subTest(state=state):
+                self.obj._set_state(state)
+                with self.assertRaises(exceptions.ChannelWrongStateError):
+                    self.obj.basic_get('test-queue', mock.Mock())
+                self.assertIsNone(self.obj._on_getok_callback)
+        send_method.assert_not_called()
+
     def test_basic_nack_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError,
                           self.obj.basic_nack, 0, False, True)
 
-    @mock.patch('pika.spec.Basic.Nack')
     @mock.patch('pika.channel.Channel._send_method')
-    def test_basic_nack_send_method_request(self, send_method, _unused):
+    def test_basic_nack_send_method_request(self, send_method):
         self.obj._set_state(self.obj.OPEN)
-        self.obj.basic_nack(1, False, True)
-        send_method.assert_called_once_with(spec.Basic.Nack(1, False, True))
+        self.obj.basic_nack(1, True, False)
+        send_method.assert_called_once_with(spec.Basic.Nack(1, True, False))
 
     def test_publish_marshaled_outputs_the_frames_when_open(self):
         self.obj._set_state(self.obj.OPEN)
@@ -956,26 +1075,23 @@ class ChannelTests(unittest.TestCase):
             self.obj.basic_qos(123, -1)
         self.assertIn('prefetch_count', ex.exception.args[0])
 
-    @mock.patch('pika.spec.Basic.Qos')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_basic_qos_rpc_request(self, rpc, _unused):
+    def test_basic_qos_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
-        self.obj.basic_qos(10, 20, False, callback=mock_callback)
-        rpc.assert_called_once_with(spec.Basic.Qos(10, 20, False),
-                                    mock_callback, [spec.Basic.QosOk])
+        self.obj.basic_qos(10, 20, True, callback=mock_callback)
+        rpc.assert_called_once_with(spec.Basic.Qos(10, 20, True), mock_callback,
+                                    [spec.Basic.QosOk])
 
     def test_basic_reject_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError,
                           self.obj.basic_reject, 1, False)
 
-    @mock.patch('pika.spec.Basic.Reject')
     @mock.patch('pika.channel.Channel._send_method')
-    def test_basic_reject_send_method_request_with_int_tag(
-            self, send_method, _unused):
+    def test_basic_reject_send_method_request_with_int_tag(self, send_method):
         self.obj._set_state(self.obj.OPEN)
-        self.obj.basic_reject(1, True)
-        send_method.assert_called_once_with(spec.Basic.Reject(1, True))
+        self.obj.basic_reject(1, False)
+        send_method.assert_called_once_with(spec.Basic.Reject(1, False))
 
     def test_basic_reject_spec_with_int_tag(self):
         decoded = spec.Basic.Reject()
@@ -984,10 +1100,8 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(decoded.delivery_tag, 1)
         self.assertIs(decoded.requeue, True)
 
-    @mock.patch('pika.spec.Basic.Reject')
     @mock.patch('pika.channel.Channel._send_method')
-    def test_basic_reject_send_method_request_with_long_tag(
-            self, send_method, _unused):
+    def test_basic_reject_send_method_request_with_long_tag(self, send_method):
         self.obj._set_state(self.obj.OPEN)
 
         # NOTE: we use `sys.maxsize` for compatibility with python 3, which
@@ -1009,9 +1123,8 @@ class ChannelTests(unittest.TestCase):
         self.assertRaises(exceptions.ChannelWrongStateError, self.obj.basic_qos,
                           0, False, True)
 
-    @mock.patch('pika.spec.Basic.Recover')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_basic_recover_rpc_request(self, rpc, _unused):
+    def test_basic_recover_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
         self.obj.basic_recover(True, callback=mock_callback)
@@ -1029,8 +1142,7 @@ class ChannelTests(unittest.TestCase):
         self.assertRaises(exceptions.ChannelWrongStateError, self.obj.close)
         self.assertTrue(self.obj.is_closed)
 
-    @mock.patch('pika.spec.Channel.Close')
-    def test_close_in_opening_state(self, _unused):
+    def test_close_in_opening_state(self):
         self.obj._set_state(self.obj.OPENING)
         self.obj._rpc = mock.Mock(wraps=self.obj._rpc)
         self.obj._cleanup = mock.Mock(wraps=self.obj._cleanup)
@@ -1089,6 +1201,48 @@ class ChannelTests(unittest.TestCase):
             basic_cancel.assert_any_call(consumer_tag='abc')
             basic_cancel.assert_any_call(consumer_tag='def')
 
+    def test_close_with_unencodable_reply_text_leaves_channel_open(self):
+        self.obj._set_state(self.obj.OPEN)
+        self.obj._consumers['abc'] = None
+        with mock.patch.object(self.obj, 'basic_cancel') as basic_cancel:
+            with self.assertRaises(exceptions.ShortStringTooLong):
+                self.obj.close(reply_text='x' * 256)
+            basic_cancel.assert_not_called()
+
+        self.assertTrue(self.obj.is_open)
+        self.assertIsNone(self.obj._closing_reason)
+        self.assertIn('abc', self.obj._consumers)
+        self.assertNotIn('abc', self.obj._cancelled)
+
+        self.obj.close()
+        self.assertTrue(self.obj.is_closing)
+
+    def test_close_with_unencodable_reply_text_while_blocking_leaves_channel_open(
+            self):
+        self.obj._set_state(self.obj.OPEN)
+        self.obj._blocking = spec.Queue.Declare('q')
+        with self.assertRaises(exceptions.ShortStringTooLong):
+            self.obj.close(reply_text='x' * 256)
+
+        self.assertTrue(self.obj.is_open)
+        self.assertIsNone(self.obj._closing_reason)
+        self.assertEqual(len(self.obj._blocked), 0)
+
+        self.obj.close()
+        self.assertTrue(self.obj.is_closing)
+        self.assertEqual(len(self.obj._blocked), 1)
+        self.assertIsInstance(self.obj._blocked[0][0], spec.Channel.Close)
+
+    def test_close_in_opening_state_with_unencodable_reply_text_stays_opening(
+            self):
+        self.obj._set_state(self.obj.OPENING)
+        with self.assertRaises(exceptions.ShortStringTooLong):
+            self.obj.close(reply_text='x' * 256)
+
+        self.assertTrue(self.obj.is_opening)
+        self.assertFalse(self.obj.is_closing)
+        self.assertIsNone(self.obj._closing_reason)
+
     def test_confirm_delivery_with_bad_callback_raises_type_error(self):
         self.assertRaises(TypeError, self.obj.confirm_delivery, 'bad-callback')
 
@@ -1110,6 +1264,27 @@ class ChannelTests(unittest.TestCase):
         self.obj.connection.basic_nack = False
         self.assertRaises(exceptions.MethodNotImplemented,
                           self.obj.confirm_delivery, logging.debug)
+
+    def test_select_confirms_reports_the_select_as_soon_as_it_is_written(self):
+        self.obj._set_state(self.obj.OPEN)
+        written = []
+        self.obj._send_method = mock.Mock(
+            side_effect=lambda method, *args: written.append(method.NAME))
+        self.obj._select_confirms(mock.Mock(), mock.Mock(),
+                                  lambda: written.append('on_sent'))
+        self.assertEqual(written, ['Confirm.Select', 'on_sent'])
+
+    def test_select_confirms_reports_a_queued_select_when_it_is_written(self):
+        self.obj._set_state(self.obj.OPEN)
+        written = []
+        self.obj._send_method = mock.Mock(
+            side_effect=lambda method, *args: written.append(method.NAME))
+        self.obj._blocking = spec.Queue.Declare.NAME
+        self.obj._select_confirms(mock.Mock(), mock.Mock(),
+                                  lambda: written.append('on_sent'))
+        self.assertEqual(written, [])
+        self.obj._on_synchronous_complete(mock.Mock())
+        self.assertEqual(written, ['Confirm.Select', 'on_sent'])
 
     def test_confirm_delivery_async(self):
         self.obj._set_state(self.obj.OPEN)
@@ -1231,22 +1406,25 @@ class ChannelTests(unittest.TestCase):
         self.assertRaises(TypeError, self.obj.exchange_bind, 'foo', 'bar',
                           'baz', None, 'callback')
 
-    @mock.patch('pika.spec.Exchange.Bind')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_exchange_bind_rpc_request(self, rpc, _unused):
+    def test_exchange_bind_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
-        self.obj.exchange_bind('foo', 'bar', 'baz', callback=mock_callback)
-        rpc.assert_called_once_with(spec.Exchange.Bind(0, 'foo', 'bar', 'baz'),
-                                    mock_callback, [spec.Exchange.BindOk])
+        self.obj.exchange_bind('foo',
+                               'bar',
+                               'baz',
+                               arguments={'x': 1},
+                               callback=mock_callback)
+        rpc.assert_called_once_with(
+            spec.Exchange.Bind(0, 'foo', 'bar', 'baz', False, {'x': 1}),
+            mock_callback, [spec.Exchange.BindOk])
 
-    @mock.patch('pika.spec.Exchange.Bind')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_exchange_bind_rpc_request_nowait(self, rpc, _unused):
+    def test_exchange_bind_rpc_request_nowait(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         self.obj.exchange_bind('foo', 'bar', 'baz', callback=None)
-        rpc.assert_called_once_with(spec.Exchange.Bind(0, 'foo', 'bar', 'baz'),
-                                    None, [])
+        rpc.assert_called_once_with(
+            spec.Exchange.Bind(0, 'foo', 'bar', 'baz', True, {}), None, [])
 
     def test_exchange_declare_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError,
@@ -1260,21 +1438,30 @@ class ChannelTests(unittest.TestCase):
                           'foo',
                           callback='callback')
 
-    @mock.patch('pika.spec.Exchange.Declare')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_exchange_declare_rpc_request(self, rpc, _unused):
+    def test_exchange_declare_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
-        self.obj.exchange_declare('foo', callback=mock_callback)
-        rpc.assert_called_once_with(spec.Exchange.Declare(0, 'foo'),
-                                    mock_callback, [spec.Exchange.DeclareOk])
+        self.obj.exchange_declare('foo',
+                                  exchange_type='topic',
+                                  passive=True,
+                                  durable=False,
+                                  auto_delete=True,
+                                  internal=False,
+                                  arguments={'x': 1},
+                                  callback=mock_callback)
+        rpc.assert_called_once_with(
+            spec.Exchange.Declare(0, 'foo', 'topic', True, False, True, False,
+                                  False, {'x': 1}), mock_callback,
+            [spec.Exchange.DeclareOk])
 
-    @mock.patch('pika.spec.Exchange.Declare')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_exchange_declare_rpc_request_nowait(self, rpc, _unused):
+    def test_exchange_declare_rpc_request_nowait(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         self.obj.exchange_declare('foo', callback=None)
-        rpc.assert_called_once_with(spec.Exchange.Declare(0, 'foo'), None, [])
+        rpc.assert_called_once_with(
+            spec.Exchange.Declare(0, 'foo', 'direct', False, False, False,
+                                  False, True, {}), None, [])
 
     def test_exchange_delete_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError,
@@ -1288,21 +1475,22 @@ class ChannelTests(unittest.TestCase):
                           'foo',
                           callback='callback')
 
-    @mock.patch('pika.spec.Exchange.Delete')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_exchange_delete_rpc_request(self, rpc, _unused):
+    def test_exchange_delete_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
-        self.obj.exchange_delete('foo', callback=mock_callback)
-        rpc.assert_called_once_with(spec.Exchange.Delete(0, 'foo'),
-                                    mock_callback, [spec.Exchange.DeleteOk])
+        self.obj.exchange_delete('foo', if_unused=True, callback=mock_callback)
+        rpc.assert_called_once_with(
+            spec.Exchange.Delete(0, 'foo', if_unused=True, nowait=False),
+            mock_callback, [spec.Exchange.DeleteOk])
 
-    @mock.patch('pika.spec.Exchange.Delete')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_exchange_delete_rpc_request_nowait(self, rpc, _unused):
+    def test_exchange_delete_rpc_request_nowait(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         self.obj.exchange_delete('foo', callback=None)
-        rpc.assert_called_once_with(spec.Exchange.Delete(0, 'foo'), None, [])
+        rpc.assert_called_once_with(
+            spec.Exchange.Delete(0, 'foo', if_unused=False, nowait=True), None,
+            [])
 
     def test_exchange_unbind_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError,
@@ -1317,28 +1505,25 @@ class ChannelTests(unittest.TestCase):
                           'baz',
                           callback='callback')
 
-    @mock.patch('pika.spec.Exchange.Unbind')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_exchange_unbind_rpc_request(self, rpc, _unused):
+    def test_exchange_unbind_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
-        self.obj.exchange_unbind('foo', 'bar', 'baz', callback=mock_callback)
-        rpc.assert_called_once_with(
-            spec.Exchange.Unbind(0, 'foo', 'bar', 'baz'), mock_callback,
-            [spec.Exchange.UnbindOk])
-
-    @mock.patch('pika.spec.Exchange.Unbind')
-    @mock.patch('pika.channel.Channel._rpc')
-    def test_exchange_unbind_rpc_request_nowait(self, rpc, _unused):
-        self.obj._set_state(self.obj.OPEN)
-        mock_callback = mock.Mock()
-        self.obj.exchange_unbind(mock_callback,
-                                 'foo',
+        self.obj.exchange_unbind('foo',
                                  'bar',
                                  'baz',
-                                 callback=None)
+                                 arguments={'x': 1},
+                                 callback=mock_callback)
         rpc.assert_called_once_with(
-            spec.Exchange.Unbind(0, 'foo', 'bar', 'baz'), None, [])
+            spec.Exchange.Unbind(0, 'foo', 'bar', 'baz', False, {'x': 1}),
+            mock_callback, [spec.Exchange.UnbindOk])
+
+    @mock.patch('pika.channel.Channel._rpc')
+    def test_exchange_unbind_rpc_request_nowait(self, rpc):
+        self.obj._set_state(self.obj.OPEN)
+        self.obj.exchange_unbind('foo', 'bar', 'baz', callback=None)
+        rpc.assert_called_once_with(
+            spec.Exchange.Unbind(0, 'foo', 'bar', 'baz', True, None), None, [])
 
     def test_flow_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError, self.obj.flow,
@@ -1348,18 +1533,16 @@ class ChannelTests(unittest.TestCase):
         self.obj._set_state(self.obj.OPEN)
         self.assertRaises(TypeError, self.obj.flow, True, 'foo')
 
-    @mock.patch('pika.spec.Channel.Flow')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_flow_on_rpc_request(self, rpc, _unused):
+    def test_flow_on_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
         self.obj.flow(True, callback=mock_callback)
         rpc.assert_called_once_with(spec.Channel.Flow(True),
                                     self.obj._on_flowok, [spec.Channel.FlowOk])
 
-    @mock.patch('pika.spec.Channel.Flow')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_flow_off_rpc_request(self, rpc, _unused):
+    def test_flow_off_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
         self.obj.flow(False, callback=mock_callback)
@@ -1408,22 +1591,25 @@ class ChannelTests(unittest.TestCase):
                           'baz',
                           callback='callback')
 
-    @mock.patch('pika.spec.Queue.Bind')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_queue_bind_rpc_request(self, rpc, _unused):
+    def test_queue_bind_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
-        self.obj.queue_bind('foo', 'bar', 'baz', callback=mock_callback)
-        rpc.assert_called_once_with(spec.Queue.Bind(0, 'foo', 'bar', 'baz'),
-                                    mock_callback, [spec.Queue.BindOk])
+        self.obj.queue_bind('foo',
+                            'bar',
+                            'baz',
+                            arguments={'x': 1},
+                            callback=mock_callback)
+        rpc.assert_called_once_with(
+            spec.Queue.Bind(0, 'foo', 'bar', 'baz', False, {'x': 1}),
+            mock_callback, [spec.Queue.BindOk])
 
-    @mock.patch('pika.spec.Queue.Bind')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_queue_bind_rpc_request_nowait(self, rpc, _unused):
+    def test_queue_bind_rpc_request_nowait(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         self.obj.queue_bind('foo', 'bar', 'baz', callback=None)
-        rpc.assert_called_once_with(spec.Queue.Bind(0, 'foo', 'bar', 'baz'),
-                                    None, [])
+        rpc.assert_called_once_with(
+            spec.Queue.Bind(0, 'foo', 'bar', 'baz', True, {}), None, [])
 
     def test_queue_declare_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError,
@@ -1438,23 +1624,31 @@ class ChannelTests(unittest.TestCase):
                           'foo',
                           callback='callback')
 
-    @mock.patch('pika.spec.Queue.Declare')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_queue_declare_rpc_request(self, rpc, _unused):
+    def test_queue_declare_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
-        self.obj.queue_declare('foo', callback=mock_callback)
-        rpc.assert_called_once_with(spec.Queue.Declare(0, 'foo'), mock_callback,
-                                    [(spec.Queue.DeclareOk, {
-                                        'queue': 'foo'
-                                    })])
+        self.obj.queue_declare('foo',
+                               passive=False,
+                               durable=True,
+                               exclusive=False,
+                               auto_delete=True,
+                               arguments={'x': 1},
+                               callback=mock_callback)
+        rpc.assert_called_once_with(
+            spec.Queue.Declare(0, 'foo', False, True, False, True, False,
+                               {'x': 1}), mock_callback,
+            [(spec.Queue.DeclareOk, {
+                'queue': 'foo'
+            })])
 
-    @mock.patch('pika.spec.Queue.Declare')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_queue_declare_rpc_request_nowait(self, rpc, _unused):
+    def test_queue_declare_rpc_request_nowait(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         self.obj.queue_declare('foo', callback=None)
-        rpc.assert_called_once_with(spec.Queue.Declare(0, 'foo'), None, [])
+        rpc.assert_called_once_with(
+            spec.Queue.Declare(0, 'foo', False, False, False, False, True, {}),
+            None, [])
 
     def test_queue_delete_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError,
@@ -1468,21 +1662,21 @@ class ChannelTests(unittest.TestCase):
                           'foo',
                           callback='callback')
 
-    @mock.patch('pika.spec.Queue.Delete')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_queue_delete_rpc_request(self, rpc, _unused):
+    def test_queue_delete_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
-        self.obj.queue_delete('foo', callback=mock_callback)
-        rpc.assert_called_once_with(spec.Queue.Delete(0, 'foo'), mock_callback,
-                                    [spec.Queue.DeleteOk])
+        self.obj.queue_delete('foo', callback=mock_callback, if_unused=True)
+        rpc.assert_called_once_with(
+            spec.Queue.Delete(0, 'foo', True, False, False), mock_callback,
+            [spec.Queue.DeleteOk])
 
-    @mock.patch('pika.spec.Queue.Delete')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_queue_delete_rpc_request_nowait(self, rpc, _unused):
+    def test_queue_delete_rpc_request_nowait(self, rpc):
         self.obj._set_state(self.obj.OPEN)
-        self.obj.queue_delete('foo', callback=None)
-        rpc.assert_called_once_with(spec.Queue.Delete(0, 'foo'), None, [])
+        self.obj.queue_delete('foo', callback=None, if_empty=True)
+        rpc.assert_called_once_with(
+            spec.Queue.Delete(0, 'foo', False, True, True), None, [])
 
     def test_queue_purge_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError,
@@ -1496,21 +1690,19 @@ class ChannelTests(unittest.TestCase):
                           'foo',
                           callback='callback')
 
-    @mock.patch('pika.spec.Queue.Purge')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_queue_purge_rpc_request(self, rpc, _unused):
+    def test_queue_purge_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
         self.obj.queue_purge('foo', callback=mock_callback)
-        rpc.assert_called_once_with(spec.Queue.Purge(0, 'foo'), mock_callback,
-                                    [spec.Queue.PurgeOk])
+        rpc.assert_called_once_with(spec.Queue.Purge(0, 'foo', False),
+                                    mock_callback, [spec.Queue.PurgeOk])
 
-    @mock.patch('pika.spec.Queue.Purge')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_queue_purge_rpc_request_nowait(self, rpc, _unused):
+    def test_queue_purge_rpc_request_nowait(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         self.obj.queue_purge('foo', callback=None)
-        rpc.assert_called_once_with(spec.Queue.Purge(0, 'foo'), None, [])
+        rpc.assert_called_once_with(spec.Queue.Purge(0, 'foo', True), None, [])
 
     def test_queue_unbind_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError,
@@ -1529,40 +1721,94 @@ class ChannelTests(unittest.TestCase):
                           'baz',
                           callback='callback')
 
-    @mock.patch('pika.spec.Queue.Unbind')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_queue_unbind_rpc_request(self, rpc, _unused):
+    def test_queue_unbind_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
-        self.obj.queue_unbind('foo', 'bar', 'baz', callback=mock_callback)
-        rpc.assert_called_once_with(spec.Queue.Unbind(0, 'foo', 'bar', 'baz'),
-                                    mock_callback, [spec.Queue.UnbindOk])
+        self.obj.queue_unbind('foo',
+                              'bar',
+                              'baz',
+                              arguments={'x': 1},
+                              callback=mock_callback)
+        rpc.assert_called_once_with(
+            spec.Queue.Unbind(0, 'foo', 'bar', 'baz', {'x': 1}), mock_callback,
+            [spec.Queue.UnbindOk])
+
+    def test_unbind_and_delete_raise_type_error_for_omitted_names(self):
+        self.obj._set_state(self.obj.OPEN)
+        for label, argument, call in (
+            ('exchange_delete', 'exchange', lambda: self.obj.exchange_delete()),
+            ('exchange_unbind destination', 'destination',
+             lambda: self.obj.exchange_unbind(source='src')),
+            ('exchange_unbind source', 'source',
+             lambda: self.obj.exchange_unbind('dest')),
+            ('queue_unbind exchange', 'exchange',
+             lambda: self.obj.queue_unbind('q')),
+        ):
+            with self.subTest(label), self.assertRaisesRegex(
+                    TypeError, f"required positional argument: '{argument}'"):
+                call()
+
+    def test_unbind_and_delete_reject_none_while_an_rpc_is_pending(self):
+        # A queued method is only encoded once the pending reply arrives, so an
+        # unchecked None would raise inside frame dispatch instead of here.
+        chan = self._real_channel()
+        chan.queue_declare('q', callback=mock.Mock())
+        for label, argument, call in (
+            ('exchange_delete', 'exchange', lambda: chan.exchange_delete(None)),
+            ('exchange_unbind destination', 'destination',
+             lambda: chan.exchange_unbind(None, 'src')),
+            ('exchange_unbind source', 'source',
+             lambda: chan.exchange_unbind('dest', None)),
+            ('queue_unbind exchange', 'exchange',
+             lambda: chan.queue_unbind('q', None)),
+        ):
+            with self.subTest(label), self.assertRaisesRegex(
+                    TypeError, f'^{argument} must be a str or bytes'):
+                call()
+        self.assertEqual(len(chan._blocked), 0)
+
+    def test_unbind_and_delete_accept_bytes_names(self):
+        # 1.5.1 sent bytes names, so each must still encode.
+        chan = self._real_channel()
+        for label, call in (
+            ('exchange_delete',
+             lambda: chan.exchange_delete(b'logs', callback=mock.Mock())),
+            ('exchange_unbind',
+             lambda: chan.exchange_unbind(b'dest', b'src', callback=mock.Mock())
+            ),
+            ('queue_unbind',
+             lambda: chan.queue_unbind('q', b'logs', callback=mock.Mock())),
+        ):
+            with self.subTest(label):
+                call()
+                method = chan.connection._send_method.call_args[0][1]
+                self.assertIn(b'logs' if label != 'exchange_unbind' else b'src',
+                              b''.join(method.encode()))
+                chan._blocking = None
 
     def test_tx_commit_raises_channel_wrong_state(self):
         self.assertRaises(exceptions.ChannelWrongStateError, self.obj.tx_commit,
                           None)
 
-    @mock.patch('pika.spec.Tx.Commit')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_tx_commit_rpc_request(self, rpc, _unused):
+    def test_tx_commit_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
         self.obj.tx_commit(callback=mock_callback)
         rpc.assert_called_once_with(spec.Tx.Commit(), mock_callback,
                                     [spec.Tx.CommitOk])
 
-    @mock.patch('pika.spec.Tx.Rollback')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_tx_rollback_rpc_request(self, rpc, _unused):
+    def test_tx_rollback_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
         self.obj.tx_rollback(callback=mock_callback)
         rpc.assert_called_once_with(spec.Tx.Rollback(), mock_callback,
                                     [spec.Tx.RollbackOk])
 
-    @mock.patch('pika.spec.Tx.Select')
     @mock.patch('pika.channel.Channel._rpc')
-    def test_tx_select_rpc_request(self, rpc, _unused):
+    def test_tx_select_rpc_request(self, rpc):
         self.obj._set_state(self.obj.OPEN)
         mock_callback = mock.Mock()
         self.obj.tx_select(callback=mock_callback)
@@ -1727,8 +1973,7 @@ class ChannelTests(unittest.TestCase):
         self.obj._on_cancelok(frame_value, mock.Mock())
         self.assertNotIn(consumer_tag, self.obj._consumers)
 
-    @mock.patch('pika.spec.Channel.CloseOk')
-    def test_on_close_from_broker_in_open_state(self, _unused):
+    def test_on_close_from_broker_in_open_state(self):
         self.obj._set_state(self.obj.OPEN)
         self.obj._send_method = mock.Mock(wraps=self.obj._send_method)
         self.obj._cleanup = mock.Mock(wraps=self.obj._cleanup)
@@ -2053,7 +2298,7 @@ class ChannelTests(unittest.TestCase):
             spec.Basic.Cancel('tag_abc'), lambda *args: None, acceptable_replies
         ]
         self.obj._rpc(*expectation)
-        self.assertIn(expectation, self.obj._blocked)
+        self.assertIn([*expectation, None], self.obj._blocked)
 
     def test_rpc_throws_value_error_with_unacceptable_replies(self):
         self.obj._set_state(self.obj.OPEN)

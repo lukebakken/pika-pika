@@ -2,6 +2,7 @@
 
 import struct
 import unittest
+from array import array
 
 from pika import DeliveryMode, exceptions, frame, spec
 
@@ -35,6 +36,32 @@ class FrameTests(unittest.TestCase):
         body = frame.Body(1, b'I like it that sound')
         self.assertEqual(body.marshal(), self.BODY_FRAME)
 
+    def test_body_marshal_uses_buffer_size_for_bytes_subclasses(self):
+
+        class MisreportedLength(bytes):
+
+            def __len__(self):
+                return 5
+
+        body = frame.Body(1, MisreportedLength(b'abc')).marshal()
+
+        self.assertEqual(struct.unpack('>BHI', body[:7]), (3, 1, 3))
+        self.assertEqual(body[7:-1], b'abc')
+
+    def test_marshal_body_frame_accepts_memoryview(self):
+        fragment = memoryview(b'xxI like it that soundxx')[2:-2]
+        marshaled = frame._marshal_body_frame(1, fragment)
+        self.assertIsInstance(marshaled, bytes)
+        self.assertEqual(marshaled, self.BODY_FRAME)
+
+    def test_body_frame_declares_memoryview_size_in_bytes(self):
+        fragment = memoryview(array('I', [1, 2, 3]))
+
+        marshaled = frame.Body(1, fragment).marshal()
+
+        self.assertEqual(struct.unpack('>BHI', marshaled[:7]), (3, 1, 12))
+        self.assertEqual(marshaled[7:-1], fragment.tobytes())
+
     def test_heartbeat_marshal(self):
         heartbeat = frame.Heartbeat()
         self.assertEqual(heartbeat.marshal(), self.HEARTBEAT)
@@ -56,6 +83,19 @@ class FrameTests(unittest.TestCase):
                                                len(self.BODY_FRAME) - 8)
         self.assertEqual(len(self.BODY_FRAME), consumed)
         self.assertIsInstance(decoded, frame.Body)
+
+    def test_decode_frame_holds_header_frames_to_their_own_limit(self):
+        header = frame.Header(1, 10, spec.BasicProperties()).marshal()
+        payload = len(header) - 8
+        consumed, decoded = frame.decode_frame(header, 0, payload - 1, payload)
+        self.assertEqual(len(header), consumed)
+        self.assertIsInstance(decoded, frame.Header)
+        with self.assertRaises(exceptions.FrameTooLargeError) as raised:
+            frame.decode_frame(header, 0, payload, payload - 1)
+        self.assertEqual((payload, payload - 1), raised.exception.args)
+        with self.assertRaises(exceptions.FrameTooLargeError):
+            frame.decode_frame(self.BODY_FRAME, 0,
+                               len(self.BODY_FRAME) - 9, len(self.BODY_FRAME))
 
     def test_decode_protocol_header_instance(self):
         self.assertIsInstance(

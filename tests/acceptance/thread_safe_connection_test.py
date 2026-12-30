@@ -10,13 +10,14 @@ real AMQP frame exchange, and real concurrent threads.
 """
 
 import contextlib
+import struct
 import threading
 import time
 import unittest
 import uuid
 
 import pika
-from pika.adapters.thread_safe_connection import Channel, Connection
+from pika.adapters.thread_safe_connection import Channel, Connection, _ioloop_waits
 from pika.exceptions import AMQPConnectionError
 from tests.misc.forward_server import ForwardServer
 from tests.misc.test_utils import retry_assertion, safe_close
@@ -41,6 +42,88 @@ class ThreadSafeTestCaseBase(unittest.TestCase):
     @staticmethod
     def _unique_queue():
         return f'tsc-test-{uuid.uuid4().hex}'
+
+
+class TestNarrowHeaderTypesAreAcceptedByTheBroker(ThreadSafeTestCaseBase):
+
+    def test(self):
+        headers = {
+            'b': pika.data.ShortShortInt(-128),
+            'B': pika.data.ShortShortUInt(255),
+            's': pika.data.ShortInt(-32768),
+            'u': pika.data.ShortUInt(65535),
+            'i': pika.data.LongUInt(4294967295),
+            'l': pika.data.LongLong(-1),
+            'f': pika.data.Float(0.1),
+        }
+        ch = self._connect().channel()
+        queue = ch.queue_declare(queue='', exclusive=True).method.queue
+        ch.basic_publish(exchange='',
+                         routing_key=queue,
+                         body=b'',
+                         properties=pika.BasicProperties(headers=headers))
+
+        method, properties, _ = ch.basic_get(queue, auto_ack=True)
+
+        self.assertIsNotNone(method, 'the broker did not route the message')
+        # 0.1 survives only as a double, so the single it returns shows `f` was sent.
+        single = struct.unpack('>f', struct.pack('>f', 0.1))[0]
+        self.assertEqual(properties.headers, dict(headers, f=single))
+        self.assertEqual(
+            {
+                key: type(value) for key, value in properties.headers.items()
+            }, {
+                'b': int,
+                'B': int,
+                's': int,
+                'u': int,
+                'i': int,
+                'l': pika.data.LongLong,
+                'f': float,
+            })
+
+
+class TestBlockingCallsBetweenTwoIOLoopsDoNotDeadlock(ThreadSafeTestCaseBase):
+    """Each IOLoop makes a blocking call on the other's connection (#1882)."""
+
+    def test(self):
+        conn_a, conn_b = self._connect(), self._connect()
+        ch_a, ch_b = conn_a.channel(), conn_b.channel()
+        outcomes = {}
+        done = {'a': threading.Event(), 'b': threading.Event()}
+
+        def on_a():
+            deadline = time.monotonic() + 5
+            while (conn_b._ioloop_thread not in _ioloop_waits and
+                   time.monotonic() < deadline):
+                time.sleep(0.01)
+            try:
+                ch_b.queue_declare(self._unique_queue(),
+                                   exclusive=True,
+                                   timeout=5)
+                outcomes['a'] = None
+            except Exception as exc:
+                outcomes['a'] = exc
+            done['a'].set()
+
+        def on_b():
+            try:
+                ch_a.queue_declare(self._unique_queue(),
+                                   exclusive=True,
+                                   timeout=10)
+                outcomes['b'] = None
+            except Exception as exc:
+                outcomes['b'] = exc
+            done['b'].set()
+
+        conn_a.add_callback_threadsafe(on_a)
+        conn_b.add_callback_threadsafe(on_b)
+        for side in done.values():
+            self.assertTrue(side.wait(timeout=20))
+        # Normally A's call raises; if B's IOLoop is slow to start waiting, B's does instead.
+        refused = [exc for exc in outcomes.values() if exc is not None]
+        self.assertEqual(len(refused), 1, outcomes)
+        self.assertIsInstance(refused[0], RuntimeError)
 
 
 class TestBasicLifecycle(ThreadSafeTestCaseBase):
@@ -617,6 +700,17 @@ class TestAddCallbackThreadsafeAfterClose(ThreadSafeTestCaseBase):
         self.assertFalse(called.is_set())
 
 
+class TestCloseReleasesTheIOLoopInterruptSockets(ThreadSafeTestCaseBase):
+    """The IOLoop's interrupt socket pair is closed by close(), not by the garbage collector."""
+
+    def test(self):
+        conn = self._connect()
+        poller = conn._connection.ioloop._poller
+        pair = poller._r_interrupt, poller._w_interrupt
+        conn.close()
+        self.assertEqual([sock.fileno() for sock in pair], [-1, -1])
+
+
 class TestContextManager(ThreadSafeTestCaseBase):
     """The context manager must close the connection on exit."""
 
@@ -726,10 +820,10 @@ class TestPublishDuringConfirmSelectRoundTrip(ThreadSafeTestCaseBase):
         reported = []
         select_sent = threading.Event()
 
-        raw_confirm_delivery = ch._channel.confirm_delivery
+        raw_select_confirms = ch._channel._select_confirms
 
         def _hooked(*args, **kwargs):
-            result = raw_confirm_delivery(*args, **kwargs)
+            result = raw_select_confirms(*args, **kwargs)
             # Confirm.Select is written and Confirm.SelectOk is still in
             # flight.  The hook only makes the timing deterministic; any thread
             # publishing while another is inside confirm_delivery lands in the
@@ -737,7 +831,7 @@ class TestPublishDuringConfirmSelectRoundTrip(ThreadSafeTestCaseBase):
             select_sent.set()
             return result
 
-        ch._channel.confirm_delivery = _hooked
+        ch._channel._select_confirms = _hooked
 
         def _publish(body):
             ch.basic_publish(
@@ -776,70 +870,6 @@ class TestPublishDuringConfirmSelectRoundTrip(ThreadSafeTestCaseBase):
 
         self.assertEqual(reported, [('A', 1), ('B', 2), ('C', 3)])
         self.assertEqual(ch.next_publish_seq_no, 4)
-
-
-class TestConfirmDeliveryRetryAgainstRealChannel(ThreadSafeTestCaseBase):
-    """
-    A retried confirm_delivery must not raise or reset the counter on a real broker.
-
-    A confirm_delivery that timed out may still have reached the broker, so the retry sends a second
-    Confirm.Select to an already-confirming channel.  The wrapper's own retry unit test uses a mock
-    raw channel, so this exercises the real pika Channel accepting that second Confirm.Select and
-    the counter surviving it (issue #1683).
-    """
-
-    def test(self):
-        conn = self._connect()
-        ch = conn.channel()
-        queue = self._unique_queue()
-        ch.queue_declare(queue=queue, durable=False, exclusive=True)
-
-        acked = []
-
-        def _on_confirm(method_frame):
-            acked.append(method_frame.method.delivery_tag)
-
-        ch.confirm_delivery(_on_confirm)
-
-        reported = []
-
-        def _publish(body):
-            ch.basic_publish(
-                exchange='',
-                routing_key=queue,
-                body=body,
-                on_publish=lambda tag, b=body: reported.append(
-                    (b.decode(), tag)),
-            )
-
-        _publish(b'A')
-
-        # Simulate the state left by a confirm_delivery that timed out after
-        # the broker already enabled confirms: the wrapper never cached the
-        # Confirm.SelectOk, so the retry is let through the guard.
-        ch._confirm_select_ok = None
-
-        # confirm_delivery blocks on the round trip, so by the time it returns
-        # the IOLoop has already run publish A, which was scheduled ahead of
-        # it; the counter is therefore a deterministic 1 (property 2).  The real
-        # channel must accept this second Confirm.Select without raising, and
-        # the retry must not reset the counter the broker never reset.
-        ch.confirm_delivery(_on_confirm)
-        self.assertEqual(ch.next_publish_seq_no, 2)
-
-        # If the retry had reset the counter, B would be tag 1; tag 2 proves it
-        # was preserved across the second Confirm.Select.
-        _publish(b'B')
-
-        @retry_assertion(timeout_sec=BLOCKING_CALL_TIMEOUT)
-        def assert_all_confirmed():
-            assert acked, 'no publisher confirm arrived'
-            self.assertEqual(max(acked), 2)
-
-        assert_all_confirmed()
-
-        self.assertEqual(reported, [('A', 1), ('B', 2)])
-        self.assertEqual(ch.next_publish_seq_no, 3)
 
 
 class TestCloseRunsQueuedCallbacksWhileConnectionWorks(ThreadSafeTestCaseBase):
