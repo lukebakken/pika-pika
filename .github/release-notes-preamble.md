@@ -14,4 +14,6 @@ A NaN `timeout` on `pika.Connection` and its channels' blocking methods, or a Na
 
 Under TLS 1.3, a broker that refuses the client certificate now ends the connection attempt with `StreamLostError`, carrying the `ssl.SSLError` alert as its `__cause__`. In 1.5.2 it was reported as `IncompatibleProtocolError` (#1917).
 
+A `str` containing a lone surrogate, as a field-table key or value, now raises the new `UnencodableStringError`, an `AMQPError`, instead of `UnicodeEncodeError`, so update any handler that catches `UnicodeEncodeError` around a publish or `client_properties` (#1940).
+
 The same notes are in the changelog, which also carries the full version history: https://pika.github.io/pika/latest/changelog/
